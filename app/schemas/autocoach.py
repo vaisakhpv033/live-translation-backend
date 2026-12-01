@@ -127,6 +127,8 @@ class AutoCoachReportPayload(BaseModel):
     termination: Optional[Dict[str, Any]] = Field(default=None, description="Call termination reason and timestamp")
     chat_history: Optional[Any] = Field(default=None, description="Full transcript messages and telemetry")
     extra_metadata: Optional[Dict[str, Any]] = Field(default=None, description="Additional context metadata")
+    model_usage: Optional[List[Dict[str, Any]]] = Field(default=None, description="LiveKit STS model token usage items")
+    model_name: Optional[str] = Field(default=None, description="Optional STS model name fallback")
     scenario: Optional[str] = Field(default=None, description="Explicit scenario name fallback")
     customer_name: Optional[str] = Field(default=None, description="Patient name fallback")
 

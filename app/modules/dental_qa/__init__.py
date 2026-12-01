@@ -4,7 +4,7 @@ Production-ready, deterministic 2-Stage Multi-Call evaluation engine for Dental 
 """
 
 from .service import DentalQAService, get_dental_qa_service
-from .models import DentalCallEvaluation
+from .models import DentalCallEvaluation, DentalCallTokenMetrics
 from .core.orchestrator import evaluate_dental_call
 from .core.stage3_scoring_engine import calculate_clamped_scores, DEFAULT_WEIGHTS
 from .core.stage4_action_verifier import verify_appointment_action
@@ -26,6 +26,7 @@ __all__ = [
     "DentalQAService",
     "get_dental_qa_service",
     "DentalCallEvaluation",
+    "DentalCallTokenMetrics",
     "evaluate_dental_call",
     "calculate_clamped_scores",
     "DEFAULT_WEIGHTS",

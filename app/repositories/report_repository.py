@@ -1,6 +1,6 @@
 import logging
 from abc import ABC, abstractmethod
-from typing import List, Optional
+from typing import Dict, List, Optional
 from datetime import datetime, UTC
 from sqlalchemy import select, or_, not_, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,6 +55,51 @@ class IReportRepository(ABC):
     async def save_dental_evaluation(self, job_id: str, payload: dict) -> None:
         """Saves granular audit and scoring metrics to dental_evaluations table."""
         pass
+
+    async def save_live_token_metrics(
+        self,
+        job_id: str,
+        token_metrics: Optional[dict],
+        model_selection: Optional[dict] = None,
+        call_type: str = "live-call",
+        clinic_id: Optional[str] = None,
+        as_of_iso: Optional[str] = None,
+    ) -> None:
+        """Computes and saves SOS Live Copilot token metrics to dental_call_token_metrics."""
+        return None
+
+    async def save_sim_token_metrics(
+        self,
+        job_id: str,
+        model_usage: Optional[list],
+        fallback_model: Optional[str] = "gemini-3.8-live",
+        call_type: str = "simulation",
+    ) -> None:
+        """Computes and saves AutoCoach STS simulator token metrics to dental_call_token_metrics."""
+        return None
+
+    async def save_qa_token_metrics(
+        self,
+        job_id: str,
+        token_usage: Optional[dict],
+        call_type: Optional[str] = None,
+    ) -> None:
+        """Updates Dental QA evaluation token metrics in dental_call_token_metrics."""
+        return None
+
+    async def reset_dental_qa_metrics(self, job_id: str) -> None:
+        """Resets Dental QA token metrics and stale dental_evaluations on retry."""
+        return None
+
+    async def get_dental_token_metrics_map(
+        self, job_ids: Optional[List[str]] = None
+    ) -> Dict[str, dict]:
+        """Fetches dental_call_token_metrics rows keyed by job_id."""
+        return {}
+
+    async def get_dental_token_metrics(self, job_id: str) -> Optional[dict]:
+        """Fetches a single dental_call_token_metrics row by job_id."""
+        return None
 
 
 class SQLAlchemyReportRepository(IReportRepository):
@@ -195,6 +240,79 @@ class SQLAlchemyReportRepository(IReportRepository):
         from app.modules.dental_qa.service import get_dental_qa_service
         dental_service = get_dental_qa_service()
         await dental_service.persist_dental_evaluation(self.session, job_id, payload)
+
+    async def save_live_token_metrics(
+        self,
+        job_id: str,
+        token_metrics: Optional[dict],
+        model_selection: Optional[dict] = None,
+        call_type: str = "live-call",
+        clinic_id: Optional[str] = None,
+        as_of_iso: Optional[str] = None,
+    ) -> None:
+        from app.modules.dental_qa.service import get_dental_qa_service
+        dental_service = get_dental_qa_service()
+        await dental_service.upsert_live_token_metrics(
+            self.session,
+            job_id=job_id,
+            token_metrics=token_metrics,
+            model_selection=model_selection,
+            call_type=call_type,
+            clinic_id=clinic_id,
+            as_of_iso=as_of_iso,
+        )
+        await self.session.commit()
+
+    async def save_sim_token_metrics(
+        self,
+        job_id: str,
+        model_usage: Optional[list],
+        fallback_model: Optional[str] = "gemini-3.8-live",
+        call_type: str = "simulation",
+    ) -> None:
+        from app.modules.dental_qa.service import get_dental_qa_service
+        dental_service = get_dental_qa_service()
+        await dental_service.upsert_sim_token_metrics(
+            self.session,
+            job_id=job_id,
+            model_usage=model_usage,
+            fallback_model=fallback_model,
+            call_type=call_type,
+        )
+        await self.session.commit()
+
+    async def save_qa_token_metrics(
+        self,
+        job_id: str,
+        token_usage: Optional[dict],
+        call_type: Optional[str] = None,
+    ) -> None:
+        from app.modules.dental_qa.service import get_dental_qa_service
+        dental_service = get_dental_qa_service()
+        await dental_service.upsert_qa_token_metrics(
+            self.session,
+            job_id=job_id,
+            token_usage=token_usage,
+            call_type=call_type,
+        )
+
+    async def reset_dental_qa_metrics(self, job_id: str) -> None:
+        from app.modules.dental_qa.service import get_dental_qa_service
+        dental_service = get_dental_qa_service()
+        await dental_service.reset_qa_metrics(self.session, job_id)
+        await self.session.commit()
+
+    async def get_dental_token_metrics_map(
+        self, job_ids: Optional[List[str]] = None
+    ) -> Dict[str, dict]:
+        from app.modules.dental_qa.service import get_dental_qa_service
+        dental_service = get_dental_qa_service()
+        return await dental_service.get_token_metrics_map(self.session, job_ids=job_ids)
+
+    async def get_dental_token_metrics(self, job_id: str) -> Optional[dict]:
+        from app.modules.dental_qa.service import get_dental_qa_service
+        dental_service = get_dental_qa_service()
+        return await dental_service.get_token_metrics_by_job_id(self.session, job_id)
 
     @staticmethod
     def _row_to_dict(row: Report) -> dict:

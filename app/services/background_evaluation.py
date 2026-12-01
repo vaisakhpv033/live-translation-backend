@@ -142,8 +142,19 @@ async def recover_stuck_reports(threshold_seconds: int = 300) -> None:
                         f"Recovering stuck evaluation for job {job_id} "
                         f"(created_at={created_at}, threshold={threshold_seconds}s)"
                     )
+                    recovered_extra = extract_extra_metadata(chat_history)
+                    if r.get("ended_at"):
+                        recovered_extra = dict(recovered_extra or {})
+                        recovered_extra.setdefault("ended_at", r["ended_at"])
                     # Dispatch as a separate background task to run concurrently
-                    asyncio.create_task(run_background_evaluation(job_id, chat_history, scenario))
+                    asyncio.create_task(
+                        run_background_evaluation(
+                            job_id,
+                            chat_history,
+                            scenario,
+                            extra_metadata=recovered_extra,
+                        )
+                    )
 
             # Recover stuck USV Doctor reports in dedicated table
             from app.modules.usv_doctor.repository import UsvDoctorReportRepository

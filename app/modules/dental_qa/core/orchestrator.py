@@ -104,11 +104,14 @@ async def evaluate_dental_call(
                 },
             ),
             token_usage={
+                "model_name": model_name,
                 "prompt_tokens": 0,
+                "cached_tokens": 0,
                 "candidates_tokens": 0,
                 "thoughts_tokens": 0,
                 "total_tokens": 0,
                 "total_cost_usd": 0.0,
+                "stages": {},
             },
         )
 
@@ -304,32 +307,32 @@ async def evaluate_dental_call(
     )
 
     # Aggregate token metrics & costs across all executed Gemini calls
-    usages = [sop_usage, clinic_usage, voice_usage, behavioral_usage, stage4_usage]
-    p_tokens = sum(u.get("promptTokenCount", 0) for u in usages)
-    cached_tokens = sum(u.get("cachedContentTokenCount", 0) for u in usages)
-    c_tokens = sum(u.get("candidatesTokenCount", 0) for u in usages)
-    t_tokens = sum(u.get("thoughtsTokenCount", 0) for u in usages)
-
     from app.modules.dental_qa.config import settings as dental_settings
-    from app.modules.usv_doctor.pricing import compute_qa_cost_usd
+    from app.services.token_pricing import compute_qa_stages_usage
 
     effective_model = model_name or dental_settings.GEMINI_MODEL
-    cost_usd = compute_qa_cost_usd(
-        model_name=effective_model,
-        prompt_tokens=p_tokens,
-        cached_tokens=cached_tokens,
-        candidates_tokens=c_tokens,
-        thoughts_tokens=t_tokens,
-    )
-
-    token_usage_dict = {
-        "prompt_tokens": p_tokens,
-        "cached_tokens": cached_tokens,
-        "candidates_tokens": c_tokens,
-        "thoughts_tokens": t_tokens,
-        "total_tokens": p_tokens + c_tokens + t_tokens,
-        "total_cost_usd": cost_usd,
+    stage_usages: dict[str, dict] = {
+        "stage1a_sop": sop_usage if isinstance(sop_usage, dict) else {},
+        "stage1b_clinic": clinic_usage if isinstance(clinic_usage, dict) else {},
     }
+    voice_subcalls = voice_usage.get("subcalls") if isinstance(voice_usage, dict) else None
+    if isinstance(voice_subcalls, dict) and voice_subcalls:
+        for sub_key, sub_usage in voice_subcalls.items():
+            if isinstance(sub_usage, dict) and sub_usage:
+                stage_usages[sub_key] = sub_usage
+    elif isinstance(voice_usage, dict) and voice_usage:
+        stage_usages["stage1c_voice"] = voice_usage
+
+    stage_usages["stage2_behavioral"] = behavioral_usage if isinstance(behavioral_usage, dict) else {}
+    if isinstance(stage4_usage, dict) and stage4_usage:
+        stage_usages["stage4_action"] = stage4_usage
+
+    as_of_iso = (extra_metadata or {}).get("ended_at")
+    token_usage_dict = compute_qa_stages_usage(
+        stage_usages=stage_usages,
+        default_model=effective_model,
+        as_of_iso=as_of_iso,
+    )
 
     return DentalQAReportCard(
         call_metadata=call_meta,

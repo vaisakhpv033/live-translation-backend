@@ -1,5 +1,72 @@
 from pydantic import BaseModel, Field
-from typing import Optional, Any
+from typing import Optional, Any, Dict, List
+
+
+class DentalLiveUsageSummary(BaseModel):
+    """Normalized SOS Live Copilot token usage and cost breakdown."""
+
+    primary_model: Optional[str] = None
+    compliance_model: Optional[str] = None
+    stt_model: Optional[str] = None
+    hints_requested: int = 0
+    hints_emitted: int = 0
+    hints_failed: int = 0
+    fallback_events_count: int = 0
+    hint_input_tokens: int = 0
+    hint_cached_tokens: int = 0
+    hint_cache_write_tokens: int = 0
+    hint_output_tokens: int = 0
+    hint_reasoning_tokens: int = 0
+    hint_total_tokens: int = 0
+    hint_cost_usd: float = 0.0
+    compliance_audits: int = 0
+    compliance_input_tokens: int = 0
+    compliance_cached_tokens: int = 0
+    compliance_output_tokens: int = 0
+    compliance_reasoning_tokens: int = 0
+    compliance_total_tokens: int = 0
+    compliance_cost_usd: float = 0.0
+    stt_sessions: int = 0
+    stt_audio_seconds: float = 0.0
+    stt_input_tokens: int = 0
+    stt_output_tokens: int = 0
+    stt_thoughts_tokens: int = 0
+    stt_total_tokens: int = 0
+    stt_cost_usd: float = 0.0
+    stt_fallback_applied: bool = False
+    total_tokens: int = 0
+    cost_usd: float = 0.0
+    raw: Optional[Dict[str, Any]] = None
+
+
+class DentalSimAgentUsageSummary(BaseModel):
+    """Normalized AutoCoach STS simulator token usage and cost summary."""
+
+    model_name: Optional[str] = None
+    input_tokens: int = 0
+    input_cached_tokens: int = 0
+    input_text_tokens: int = 0
+    input_audio_tokens: int = 0
+    output_tokens: int = 0
+    output_text_tokens: int = 0
+    output_audio_tokens: int = 0
+    reasoning_tokens: int = 0
+    total_tokens: int = 0
+    cost_usd: float = 0.0
+    raw: Optional[List[Dict[str, Any]]] = None
+
+
+class DentalQAUsageSummary(BaseModel):
+    """Normalized Dental QA Engine post-call evaluation token usage and cost summary."""
+
+    model_name: Optional[str] = None
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    candidates_tokens: int = 0
+    thoughts_tokens: int = 0
+    total_tokens: int = 0
+    cost_usd: float = 0.0
+    stages: Optional[Dict[str, Any]] = None
 
 
 class ReportCreate(BaseModel):
@@ -12,6 +79,7 @@ class ReportCreate(BaseModel):
     room: str = Field(..., description="Human-readable room name")
     started_at: Optional[str] = Field(None, description="ISO timestamp of call start")
     ended_at: str = Field(..., description="ISO timestamp of call end")
+    duration_seconds: Optional[int] = Field(None, description="Optional explicit call duration in seconds")
     summary: Optional[Any] = Field(None, description="Optional pre-computed summary (dict or string)")
     chat_history: Optional[dict] = Field(None, description="LiveKit chat history object")
     customer_name: Optional[str] = Field(None, description="Customer name")
@@ -35,6 +103,14 @@ class ReportSummary(BaseModel):
     agent_type: Optional[str] = None
     scenario: Optional[str] = None
     readiness_assessment: Optional[str] = None
+    live_total_tokens: int = 0
+    sim_agent_total_tokens: int = 0
+    qa_total_tokens: int = 0
+    total_tokens: int = 0
+    live_cost_usd: float = 0.0
+    sim_agent_cost_usd: float = 0.0
+    qa_cost_usd: float = 0.0
+    total_cost_usd: float = 0.0
 
 
 class ReportDetail(BaseModel):
@@ -56,6 +132,10 @@ class ReportDetail(BaseModel):
     sales_rep: Optional[str] = None
     scenario: Optional[str] = None
     created_at: Optional[str] = None
+    live_usage: Optional[DentalLiveUsageSummary] = None
+    sim_agent_usage: Optional[DentalSimAgentUsageSummary] = None
+    qa_usage: Optional[DentalQAUsageSummary] = None
+    total_cost_usd: float = 0.0
 
 
 class ReportListResponse(BaseModel):

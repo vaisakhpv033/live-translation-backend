@@ -203,12 +203,19 @@ async def receive_autocoach_report(
         if extra_metadata and isinstance(chat_history_dict, dict) and not chat_history_dict.get("extra_metadata"):
             chat_history_dict["extra_metadata"] = extra_metadata
 
+        duration_sec = (
+            max(0, int(round(payload.duration_seconds)))
+            if payload.duration_seconds is not None
+            else None
+        )
+
         adapted_report = ReportCreate(
             job_id=payload.job_id,
             room_id=room_id,
             room=room_name,
             started_at=payload.started_at,
             ended_at=payload.ended_at,
+            duration_seconds=duration_sec,
             customer_name=patient_name,
             agent_type="AutoCoach STS",
             sales_rep=sales_rep,
@@ -217,6 +224,15 @@ async def receive_autocoach_report(
         )
 
         result = await report_service.receive_report(adapted_report)
+
+        if payload.model_usage is not None:
+            fallback_model = payload.model_name or sim_data.get("model_name") or "gemini-3.8-live"
+            await report_service.record_sim_token_metrics(
+                job_id=payload.job_id,
+                model_usage=payload.model_usage,
+                fallback_model=fallback_model,
+                call_type="simulation",
+            )
 
         # Trigger background evaluation with Dental Front Desk SOP Rubric
         chat_history_str = json.dumps(chat_history_dict) if chat_history_dict else None
@@ -294,6 +310,8 @@ async def receive_live_call_report(
         # Build extra_metadata enriched with live-call telemetry
         extra_meta = dict(payload.extra_metadata or {})
         extra_meta["call_type"] = payload.call_type or "live-call"
+        if payload.ended_at:
+            extra_meta.setdefault("ended_at", payload.ended_at)
         if payload.token_metrics:
             extra_meta["token_metrics"] = payload.token_metrics
         if payload.alert_ledger:
@@ -305,8 +323,18 @@ async def receive_live_call_report(
         if payload.clinic_id:
             extra_meta["clinic_id"] = payload.clinic_id
 
-        if chat_history_dict is not None and not chat_history_dict.get("extra_metadata"):
-            chat_history_dict["extra_metadata"] = extra_meta
+        if chat_history_dict is not None:
+            existing_extra = chat_history_dict.get("extra_metadata")
+            if isinstance(existing_extra, dict):
+                chat_history_dict["extra_metadata"] = {**existing_extra, **extra_meta}
+            else:
+                chat_history_dict["extra_metadata"] = extra_meta
+
+        duration_sec = (
+            max(0, int(round(payload.duration_seconds)))
+            if payload.duration_seconds is not None
+            else None
+        )
 
         adapted_report = ReportCreate(
             job_id=payload.job_id,
@@ -314,6 +342,7 @@ async def receive_live_call_report(
             room=room_name,
             started_at=payload.started_at,
             ended_at=payload.ended_at,
+            duration_seconds=duration_sec,
             customer_name=patient_name,
             agent_type=payload.agent_type or "SOS Live Copilot",
             sales_rep=sales_rep,
@@ -322,6 +351,16 @@ async def receive_live_call_report(
         )
 
         result = await report_service.receive_report(adapted_report)
+
+        if payload.token_metrics is not None or (payload.call_type or "live-call") == "live-call":
+            await report_service.record_live_token_metrics(
+                job_id=payload.job_id,
+                token_metrics=payload.token_metrics,
+                model_selection=extra_meta.get("model_selection"),
+                call_type=payload.call_type or "live-call",
+                clinic_id=payload.clinic_id,
+                as_of_iso=payload.ended_at,
+            )
 
         # Trigger background evaluation with 3-Stage Dental Front Desk SOP & Clinic Rubric
         chat_history_str = json.dumps(chat_history_dict) if chat_history_dict else None

@@ -1,8 +1,17 @@
+import inspect
 import json
 import logging
 from abc import ABC, abstractmethod
 from typing import List, Optional, Any, Dict
-from app.schemas.report import ReportCreate, ReportSummary, ReportDetail, ReportListResponse
+from app.schemas.report import (
+    DentalLiveUsageSummary,
+    DentalQAUsageSummary,
+    DentalSimAgentUsageSummary,
+    ReportCreate,
+    ReportDetail,
+    ReportListResponse,
+    ReportSummary,
+)
 from app.repositories.report_repository import IReportRepository
 from app.services.evaluation_service import IEvaluationService
 
@@ -63,6 +72,28 @@ class IReportService(ABC):
         """Retrieves all reports with status = 'ongoing'."""
         pass
 
+    async def record_live_token_metrics(
+        self,
+        job_id: str,
+        token_metrics: Optional[dict],
+        model_selection: Optional[dict] = None,
+        call_type: str = "live-call",
+        clinic_id: Optional[str] = None,
+        as_of_iso: Optional[str] = None,
+    ) -> None:
+        """Persists SOS Live Copilot token metrics immediately upon report ingestion."""
+        return None
+
+    async def record_sim_token_metrics(
+        self,
+        job_id: str,
+        model_usage: Optional[list],
+        fallback_model: Optional[str] = "gemini-3.8-live",
+        call_type: str = "simulation",
+    ) -> None:
+        """Persists AutoCoach STS simulator token metrics immediately upon report ingestion."""
+        return None
+
 
 class ReportService(IReportService):
     """
@@ -77,6 +108,15 @@ class ReportService(IReportService):
         self.repository = repository
         self.evaluation_service = evaluation_service
 
+    async def _call_repo(self, method_name: str, *args: Any, default: Any = None, **kwargs: Any) -> Any:
+        fn = getattr(self.repository, method_name, None)
+        if fn is None:
+            return default
+        res = fn(*args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return default
+
     async def receive_report(self, payload: ReportCreate) -> dict:
         logger.info(f"Receiving report for job: {payload.job_id}")
 
@@ -90,6 +130,7 @@ class ReportService(IReportService):
             "room": payload.room,
             "started_at": payload.started_at,
             "ended_at": payload.ended_at,
+            "duration_seconds": payload.duration_seconds,
             "summary": None,
             "overall_score": 0,
             "chat_history": chat_history_str,
@@ -106,6 +147,40 @@ class ReportService(IReportService):
             "message": f"Report for job {payload.job_id} received. Evaluation will run in background.",
         }
 
+    async def record_live_token_metrics(
+        self,
+        job_id: str,
+        token_metrics: Optional[dict],
+        model_selection: Optional[dict] = None,
+        call_type: str = "live-call",
+        clinic_id: Optional[str] = None,
+        as_of_iso: Optional[str] = None,
+    ) -> None:
+        await self._call_repo(
+            "save_live_token_metrics",
+            job_id=job_id,
+            token_metrics=token_metrics,
+            model_selection=model_selection,
+            call_type=call_type,
+            clinic_id=clinic_id,
+            as_of_iso=as_of_iso,
+        )
+
+    async def record_sim_token_metrics(
+        self,
+        job_id: str,
+        model_usage: Optional[list],
+        fallback_model: Optional[str] = "gemini-3.8-live",
+        call_type: str = "simulation",
+    ) -> None:
+        await self._call_repo(
+            "save_sim_token_metrics",
+            job_id=job_id,
+            model_usage=model_usage,
+            fallback_model=fallback_model,
+            call_type=call_type,
+        )
+
     async def evaluate_and_update(
         self,
         job_id: str,
@@ -118,24 +193,61 @@ class ReportService(IReportService):
         This method is designed to be called from FastAPI BackgroundTasks.
         """
         try:
-            if extra_metadata is not None:
-                report_card, overall_score = await self.evaluation_service.evaluate_chat_history(
-                    chat_history_str, scenario=scenario, extra_metadata=extra_metadata
-                )
-            else:
-                report_card, overall_score = await self.evaluation_service.evaluate_chat_history(
-                    chat_history_str, scenario=scenario
-                )
+            report_row = await self._call_repo("get_by_job_id", job_id, default=None)
+            row_dict = report_row if isinstance(report_row, dict) else {}
+
+            patient_name = row_dict.get("customer_name")
+            trainee_name = row_dict.get("sales_rep")
+            duration_seconds = row_dict.get("duration_seconds")
+            ended_at = row_dict.get("ended_at")
+
+            effective_extra: Optional[dict] = dict(extra_metadata) if isinstance(extra_metadata, dict) else None
+            if ended_at and (effective_extra is None or not effective_extra.get("ended_at")):
+                effective_extra = dict(effective_extra or {})
+                effective_extra["ended_at"] = ended_at
+
+            eval_kwargs: Dict[str, Any] = {}
+            if effective_extra is not None:
+                eval_kwargs["extra_metadata"] = effective_extra
+            if row_dict:
+                eval_kwargs["job_id"] = job_id
+                if patient_name:
+                    eval_kwargs["patient_name"] = patient_name
+                if trainee_name:
+                    eval_kwargs["trainee_name"] = trainee_name
+                if duration_seconds is not None:
+                    eval_kwargs["call_duration_seconds"] = duration_seconds
+
+            report_card, overall_score = await self.evaluation_service.evaluate_chat_history(
+                chat_history_str,
+                scenario=scenario,
+                **eval_kwargs,
+            )
             if report_card:
                 summary_json = json.dumps(report_card)
                 await self.repository.update_summary(job_id, summary_json, overall_score, "completed")
 
-                # If dental evaluation, dual-write to dental_evaluations table
-                if "sop_audit_table" in report_card or (scenario and (scenario.startswith("dental") or "autocoach" in scenario.lower())):
+                is_dental_report = "sop_audit_table" in report_card or (
+                    scenario and (scenario.startswith("dental") or "autocoach" in scenario.lower())
+                )
+                if is_dental_report:
                     try:
                         await self.repository.save_dental_evaluation(job_id, report_card)
                     except Exception as de_err:
                         logger.error(f"Error persisting to dental_evaluations for job {job_id}: {de_err}")
+                    try:
+                        call_type = (effective_extra or {}).get("call_type")
+                        if not call_type:
+                            agent_type = (row_dict.get("agent_type") or "").strip()
+                            call_type = "live-call" if agent_type == "SOS Live Copilot" else "simulation"
+                        await self._call_repo(
+                            "save_qa_token_metrics",
+                            job_id,
+                            report_card.get("token_usage"),
+                            call_type=call_type,
+                        )
+                    except Exception as tm_err:
+                        logger.error(f"Error persisting QA token metrics for job {job_id}: {tm_err}")
 
                 logger.info(f"Evaluation completed for job {job_id}: score={overall_score}")
             else:
@@ -158,9 +270,24 @@ class ReportService(IReportService):
             or room.startswith("sos-call-")
         )
 
-    def _build_list_response(self, rows: List[dict]) -> ReportListResponse:
+    @staticmethod
+    def _parse_json_field(val: Any) -> Any:
+        if isinstance(val, str):
+            try:
+                return json.loads(val)
+            except Exception:
+                return None
+        return val
+
+    def _build_list_response(
+        self,
+        rows: List[dict],
+        token_map: Optional[Dict[str, dict]] = None,
+        include_token_stats: bool = False,
+    ) -> ReportListResponse:
         reports = []
         completed_reports = []
+        token_lookup = token_map or {}
 
         readiness_counts = {
             "Production Ready": 0,
@@ -170,8 +297,48 @@ class ReportService(IReportService):
             "Not Ready": 0,
         }
 
+        total_live_tokens = 0
+        total_sim_tokens = 0
+        total_qa_tokens = 0
+        total_live_cost = 0.0
+        total_sim_cost = 0.0
+        total_qa_cost = 0.0
+
         for r in rows:
             readiness = self._extract_readiness(r.get("summary")) if r.get("status") == "completed" else "Developing"
+            t_row = token_lookup.get(r["job_id"])
+
+            live_tok = 0
+            sim_tok = 0
+            qa_tok = 0
+            live_cost = 0.0
+            sim_cost = 0.0
+            qa_cost = 0.0
+
+            if t_row:
+                live_tok = int(t_row.get("live_total_tokens") or 0)
+                sim_tok = int(t_row.get("sim_agent_total_tokens") or 0)
+                qa_tok = int(t_row.get("qa_total_tokens") or 0)
+                live_cost = float(t_row.get("live_cost_usd") or 0.0)
+                sim_cost = float(t_row.get("sim_agent_cost_usd") or 0.0)
+                qa_cost = float(t_row.get("qa_cost_usd") or 0.0)
+            elif include_token_stats:
+                parsed_summary = self._parse_json_field(r.get("summary"))
+                if isinstance(parsed_summary, dict) and isinstance(parsed_summary.get("token_usage"), dict):
+                    tu = parsed_summary["token_usage"]
+                    qa_tok = int(tu.get("total_tokens") or 0)
+                    qa_cost = float(tu.get("total_cost_usd") or 0.0)
+
+            row_total_tokens = live_tok + sim_tok + qa_tok
+            row_total_cost = round(live_cost + sim_cost + qa_cost, 6)
+
+            total_live_tokens += live_tok
+            total_sim_tokens += sim_tok
+            total_qa_tokens += qa_tok
+            total_live_cost += live_cost
+            total_sim_cost += sim_cost
+            total_qa_cost += qa_cost
+
             reports.append(
                 ReportSummary(
                     job_id=r["job_id"],
@@ -185,12 +352,19 @@ class ReportService(IReportService):
                     agent_type=r.get("agent_type"),
                     scenario=r.get("scenario"),
                     readiness_assessment=readiness,
+                    live_total_tokens=live_tok,
+                    sim_agent_total_tokens=sim_tok,
+                    qa_total_tokens=qa_tok,
+                    total_tokens=row_total_tokens,
+                    live_cost_usd=round(live_cost, 6),
+                    sim_agent_cost_usd=round(sim_cost, 6),
+                    qa_cost_usd=round(qa_cost, 6),
+                    total_cost_usd=row_total_cost,
                 )
             )
 
             if r.get("status") == "completed":
                 completed_reports.append(r)
-                # Parse readiness from summary
                 readiness = self._extract_readiness(r.get("summary"))
                 if readiness in readiness_counts:
                     readiness_counts[readiness] += 1
@@ -200,13 +374,26 @@ class ReportService(IReportService):
         if total_calls > 0:
             avg_score = int(sum(r.get("overall_score", 0) for r in completed_reports) / total_calls)
 
+        stats: Dict[str, Any] = {
+            "total_calls": total_calls,
+            "avg_score": avg_score,
+            "readiness": readiness_counts,
+        }
+        if include_token_stats:
+            stats.update({
+                "total_live_tokens": total_live_tokens,
+                "total_sim_agent_tokens": total_sim_tokens,
+                "total_qa_tokens": total_qa_tokens,
+                "total_tokens": total_live_tokens + total_sim_tokens + total_qa_tokens,
+                "total_live_cost_usd": round(total_live_cost, 6),
+                "total_sim_agent_cost_usd": round(total_sim_cost, 6),
+                "total_qa_cost_usd": round(total_qa_cost, 6),
+                "total_cost_usd": round(total_live_cost + total_sim_cost + total_qa_cost, 6),
+            })
+
         return ReportListResponse(
             reports=reports,
-            stats={
-                "total_calls": total_calls,
-                "avg_score": avg_score,
-                "readiness": readiness_counts,
-            },
+            stats=stats,
         )
 
     @staticmethod
@@ -242,7 +429,6 @@ class ReportService(IReportService):
             if not isinstance(item, dict):
                 continue
 
-            # Skip non-message items only if 'type' is explicitly provided and not a message
             if "type" in item and item.get("type") not in ("message", "text", "transcript"):
                 continue
 
@@ -250,7 +436,6 @@ class ReportService(IReportService):
             if role == "system":
                 continue
 
-            # Extract text from content (list or str), or fallback to text/message/transcript
             content_val = item.get("content")
             text = ""
             if isinstance(content_val, list) and content_val:
@@ -269,10 +454,6 @@ class ReportService(IReportService):
             if not text:
                 continue
 
-            # Role / Speaker normalization:
-            # Frontend aligns:
-            # - 'user': representative / front desk trainee (right side)
-            # - 'assistant': patient / customer (left side)
             speaker_val = (item.get("speaker") or "").strip().lower()
             if speaker_val:
                 if any(k in speaker_val for k in ["trainee", "front desk", "rep", "agent", "user"]):
@@ -299,8 +480,129 @@ class ReportService(IReportService):
 
         return chat_history
 
-    def _row_to_report_detail(self, row: dict) -> ReportDetail:
-        # Parse summary and chat_history from stored JSON strings
+    def _build_usage_summaries(
+        self,
+        token_row: Optional[dict],
+        summary: Any,
+    ) -> tuple[
+        Optional[DentalLiveUsageSummary],
+        Optional[DentalSimAgentUsageSummary],
+        Optional[DentalQAUsageSummary],
+        float,
+    ]:
+        live_usage: Optional[DentalLiveUsageSummary] = None
+        sim_usage: Optional[DentalSimAgentUsageSummary] = None
+        qa_usage: Optional[DentalQAUsageSummary] = None
+        total_cost = 0.0
+
+        if token_row:
+            has_live = (
+                token_row.get("call_type") == "live-call"
+                or bool(token_row.get("raw_live_token_metrics"))
+                or int(token_row.get("live_total_tokens") or 0) > 0
+                or float(token_row.get("live_cost_usd") or 0.0) > 0.0
+            )
+            if has_live:
+                raw_live = self._parse_json_field(token_row.get("raw_live_token_metrics"))
+                live_usage = DentalLiveUsageSummary(
+                    primary_model=token_row.get("live_primary_model"),
+                    compliance_model=token_row.get("live_compliance_model"),
+                    stt_model=token_row.get("live_stt_model"),
+                    hints_requested=token_row.get("live_hints_requested", 0),
+                    hints_emitted=token_row.get("live_hints_emitted", 0),
+                    hints_failed=token_row.get("live_hints_failed", 0),
+                    fallback_events_count=token_row.get("live_fallback_events_count", 0),
+                    hint_input_tokens=token_row.get("live_hint_input_tokens", 0),
+                    hint_cached_tokens=token_row.get("live_hint_cached_tokens", 0),
+                    hint_cache_write_tokens=token_row.get("live_hint_cache_write_tokens", 0),
+                    hint_output_tokens=token_row.get("live_hint_output_tokens", 0),
+                    hint_reasoning_tokens=token_row.get("live_hint_reasoning_tokens", 0),
+                    hint_total_tokens=token_row.get("live_hint_total_tokens", 0),
+                    hint_cost_usd=round(float(token_row.get("live_hint_cost_usd") or 0.0), 6),
+                    compliance_audits=token_row.get("live_compliance_audits", 0),
+                    compliance_input_tokens=token_row.get("live_compliance_input_tokens", 0),
+                    compliance_cached_tokens=token_row.get("live_compliance_cached_tokens", 0),
+                    compliance_output_tokens=token_row.get("live_compliance_output_tokens", 0),
+                    compliance_reasoning_tokens=token_row.get("live_compliance_reasoning_tokens", 0),
+                    compliance_total_tokens=token_row.get("live_compliance_total_tokens", 0),
+                    compliance_cost_usd=round(float(token_row.get("live_compliance_cost_usd") or 0.0), 6),
+                    stt_sessions=token_row.get("live_stt_sessions", 0),
+                    stt_audio_seconds=round(float(token_row.get("live_stt_audio_seconds") or 0.0), 2),
+                    stt_input_tokens=token_row.get("live_stt_input_tokens", 0),
+                    stt_output_tokens=token_row.get("live_stt_output_tokens", 0),
+                    stt_thoughts_tokens=token_row.get("live_stt_thoughts_tokens", 0),
+                    stt_total_tokens=token_row.get("live_stt_total_tokens", 0),
+                    stt_cost_usd=round(float(token_row.get("live_stt_cost_usd") or 0.0), 6),
+                    stt_fallback_applied=bool(token_row.get("live_stt_fallback_applied")),
+                    total_tokens=token_row.get("live_total_tokens", 0),
+                    cost_usd=round(float(token_row.get("live_cost_usd") or 0.0), 6),
+                    raw=raw_live if isinstance(raw_live, dict) else None,
+                )
+
+            has_sim = (
+                bool(token_row.get("raw_sim_model_usage"))
+                or int(token_row.get("sim_agent_total_tokens") or 0) > 0
+                or float(token_row.get("sim_agent_cost_usd") or 0.0) > 0.0
+            )
+            if has_sim:
+                raw_sim = self._parse_json_field(token_row.get("raw_sim_model_usage"))
+                sim_usage = DentalSimAgentUsageSummary(
+                    model_name=token_row.get("sim_agent_model_name"),
+                    input_tokens=token_row.get("sim_agent_input_tokens", 0),
+                    input_cached_tokens=token_row.get("sim_agent_input_cached_tokens", 0),
+                    input_text_tokens=token_row.get("sim_agent_input_text_tokens", 0),
+                    input_audio_tokens=token_row.get("sim_agent_input_audio_tokens", 0),
+                    output_tokens=token_row.get("sim_agent_output_tokens", 0),
+                    output_text_tokens=token_row.get("sim_agent_output_text_tokens", 0),
+                    output_audio_tokens=token_row.get("sim_agent_output_audio_tokens", 0),
+                    reasoning_tokens=token_row.get("sim_agent_reasoning_tokens", 0),
+                    total_tokens=token_row.get("sim_agent_total_tokens", 0),
+                    cost_usd=round(float(token_row.get("sim_agent_cost_usd") or 0.0), 6),
+                    raw=raw_sim if isinstance(raw_sim, list) else None,
+                )
+
+            has_qa = (
+                bool(token_row.get("qa_model_name"))
+                or bool(token_row.get("raw_qa_stage_usage"))
+                or int(token_row.get("qa_total_tokens") or 0) > 0
+            )
+            if has_qa:
+                raw_stages = self._parse_json_field(token_row.get("raw_qa_stage_usage"))
+                qa_usage = DentalQAUsageSummary(
+                    model_name=token_row.get("qa_model_name"),
+                    prompt_tokens=token_row.get("qa_prompt_tokens", 0),
+                    cached_tokens=token_row.get("qa_cached_tokens", 0),
+                    candidates_tokens=token_row.get("qa_candidates_tokens", 0),
+                    thoughts_tokens=token_row.get("qa_thoughts_tokens", 0),
+                    total_tokens=token_row.get("qa_total_tokens", 0),
+                    cost_usd=round(float(token_row.get("qa_cost_usd") or 0.0), 6),
+                    stages=raw_stages if isinstance(raw_stages, dict) else None,
+                )
+
+            total_cost = round(float(token_row.get("total_cost_usd") or 0.0), 6)
+
+        if qa_usage is None and isinstance(summary, dict) and isinstance(summary.get("token_usage"), dict):
+            tu = summary["token_usage"]
+            qa_usage = DentalQAUsageSummary(
+                model_name=tu.get("model_name"),
+                prompt_tokens=int(tu.get("prompt_tokens") or 0),
+                cached_tokens=int(tu.get("cached_tokens") or 0),
+                candidates_tokens=int(tu.get("candidates_tokens") or 0),
+                thoughts_tokens=int(tu.get("thoughts_tokens") or 0),
+                total_tokens=int(tu.get("total_tokens") or 0),
+                cost_usd=round(float(tu.get("total_cost_usd") or 0.0), 6),
+                stages=tu.get("stages") if isinstance(tu.get("stages"), dict) else None,
+            )
+            if not token_row:
+                total_cost = qa_usage.cost_usd
+
+        return live_usage, sim_usage, qa_usage, total_cost
+
+    def _row_to_report_detail(
+        self,
+        row: dict,
+        token_row: Optional[dict] = None,
+    ) -> ReportDetail:
         summary = row.get("summary")
         if summary and isinstance(summary, str):
             try:
@@ -309,6 +611,10 @@ class ReportService(IReportService):
                 pass
 
         chat_history = self._parse_chat_history(row.get("chat_history"))
+        live_usage, sim_usage, qa_usage, total_cost = self._build_usage_summaries(
+            token_row=token_row,
+            summary=summary,
+        )
 
         return ReportDetail(
             job_id=row["job_id"],
@@ -326,6 +632,10 @@ class ReportService(IReportService):
             sales_rep=row.get("sales_rep"),
             scenario=row.get("scenario"),
             created_at=row.get("created_at"),
+            live_usage=live_usage,
+            sim_agent_usage=sim_usage,
+            qa_usage=qa_usage,
+            total_cost_usd=total_cost,
         )
 
     async def list_reports(self) -> ReportListResponse:
@@ -336,7 +646,11 @@ class ReportService(IReportService):
     async def list_autocoach_reports(self) -> ReportListResponse:
         logger.info("Listing AutoCoach dental reports")
         rows = await self.repository.get_autocoach_reports()
-        return self._build_list_response(rows)
+        job_ids = [r["job_id"] for r in rows]
+        token_map = await self._call_repo("get_dental_token_metrics_map", job_ids, default={})
+        if not isinstance(token_map, dict):
+            token_map = {}
+        return self._build_list_response(rows, token_map=token_map, include_token_stats=True)
 
     async def get_report(self, job_id: str) -> Optional[ReportDetail]:
         logger.info(f"Getting legacy report detail: {job_id}")
@@ -350,7 +664,10 @@ class ReportService(IReportService):
         row = await self.repository.get_by_job_id(job_id)
         if not row or not self._is_autocoach_row(row):
             return None
-        return self._row_to_report_detail(row)
+        token_row = await self._call_repo("get_dental_token_metrics", job_id, default=None)
+        if not isinstance(token_row, dict):
+            token_row = None
+        return self._row_to_report_detail(row, token_row=token_row)
 
     async def get_report_status(self, job_id: str) -> Optional[dict]:
         row = await self.repository.get_by_job_id(job_id)
@@ -385,6 +702,7 @@ class ReportService(IReportService):
             return {"status": "error", "message": "AutoCoach report not found"}
 
         await self.repository.update_summary(job_id, None, 0, "ongoing")
+        await self._call_repo("reset_dental_qa_metrics", job_id)
         return {
             "status": "success",
             "message": f"Retry evaluation started for AutoCoach job {job_id}.",

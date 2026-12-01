@@ -11,6 +11,7 @@ import logging
 from datetime import datetime, UTC
 from typing import Optional, Tuple, Dict, Any, List
 
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -19,7 +20,11 @@ from app.modules.dental_qa.schemas import (
     CallMetadata,
     DentalQAReportCard,
 )
-from app.modules.dental_qa.models import DentalCallEvaluation
+from app.modules.dental_qa.models import DentalCallEvaluation, DentalCallTokenMetrics
+from app.services.token_pricing import (
+    aggregate_agent_usage,
+    compute_live_copilot_usage,
+)
 
 logger = logging.getLogger("translation-agent-backend.modules.dental_qa.service")
 
@@ -163,6 +168,7 @@ class DentalQAService:
         job_id: Optional[str] = None,
         patient_name: Optional[str] = None,
         trainee_name: Optional[str] = None,
+        call_duration_seconds: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Creates a protected zero-valued report card payload when a call contains
@@ -227,14 +233,17 @@ class DentalQAService:
                 "lead_provider": "Dr. Mahima Gupta",
                 "trainee_name": trainee_name or "Front Desk Trainee",
                 "patient_name": patient_name or "Dental Patient",
-                "call_duration_seconds": 0,
+                "call_duration_seconds": call_duration_seconds or 0,
             },
             "token_usage": {
+                "model_name": None,
                 "prompt_tokens": 0,
+                "cached_tokens": 0,
                 "candidates_tokens": 0,
                 "thoughts_tokens": 0,
                 "total_tokens": 0,
                 "total_cost_usd": 0.0,
+                "stages": {},
             },
         }
 
@@ -246,6 +255,7 @@ class DentalQAService:
         patient_name: Optional[str] = None,
         trainee_name: Optional[str] = None,
         extra_metadata: Optional[dict] = None,
+        call_duration_seconds: Optional[int] = None,
     ) -> Tuple[Optional[Dict[str, Any]], int]:
         """
         Executes the 2-Stage Multi-Call evaluation pipeline and returns
@@ -263,6 +273,7 @@ class DentalQAService:
                 job_id=job_id,
                 patient_name=patient_name,
                 trainee_name=trainee_name,
+                call_duration_seconds=call_duration_seconds,
             )
             return empty_payload, 0
 
@@ -272,6 +283,7 @@ class DentalQAService:
             trainee_name=trainee_name or "Front Desk Trainee",
             clinic_name="Citrus Smiles Dental",
             lead_provider="Dr. Mahima Gupta",
+            call_duration_seconds=call_duration_seconds,
         )
 
         try:
@@ -453,11 +465,16 @@ class DentalQAService:
                 compliance_review_security=json.dumps(scores_dict.get("compliance_review_security", {})),
                 assessment_reasoning_justification=scores_dict.get("readiness_reasoning"),
 
+                qa_model_name=tokens.get("model_name"),
                 total_prompt_tokens=tokens.get("prompt_tokens", 0),
+                total_cached_tokens=tokens.get("cached_tokens", 0),
                 total_candidates_tokens=tokens.get("candidates_tokens", 0),
                 total_thoughts_tokens=tokens.get("thoughts_tokens", 0),
+                total_tokens=tokens.get("total_tokens", 0),
                 estimated_cost_usd=tokens.get("total_cost_usd", 0.0),
+                qa_stage_breakdown=json.dumps(tokens.get("stages", {})) if tokens.get("stages") is not None else None,
                 created_at=now_iso,
+                updated_at=now_iso,
             )
 
             # On conflict with same id, update record
@@ -486,19 +503,328 @@ class DentalQAService:
                     "coaching_recommendations": stmt.excluded.coaching_recommendations,
                     "compliance_review_security": stmt.excluded.compliance_review_security,
                     "assessment_reasoning_justification": stmt.excluded.assessment_reasoning_justification,
+                    "qa_model_name": stmt.excluded.qa_model_name,
                     "total_prompt_tokens": stmt.excluded.total_prompt_tokens,
+                    "total_cached_tokens": stmt.excluded.total_cached_tokens,
                     "total_candidates_tokens": stmt.excluded.total_candidates_tokens,
                     "total_thoughts_tokens": stmt.excluded.total_thoughts_tokens,
+                    "total_tokens": stmt.excluded.total_tokens,
                     "estimated_cost_usd": stmt.excluded.estimated_cost_usd,
-                    "created_at": stmt.excluded.created_at,
+                    "qa_stage_breakdown": stmt.excluded.qa_stage_breakdown,
+                    "updated_at": stmt.excluded.updated_at,
                 }
             )
 
-            await session.execute(stmt)
+            if hasattr(session, "begin_nested"):
+                async with session.begin_nested():
+                    await session.execute(stmt)
+            else:
+                await session.execute(stmt)
             logger.info(f"Persisted structured dental evaluation for job {job_id} into dental_evaluations table.")
 
         except Exception as e:
             logger.exception(f"Failed to persist structured dental evaluation for job {job_id}: {e}")
+
+    async def upsert_live_token_metrics(
+        self,
+        session: AsyncSession,
+        job_id: str,
+        token_metrics: Optional[Dict[str, Any]],
+        model_selection: Optional[Dict[str, Any]] = None,
+        call_type: str = "live-call",
+        clinic_id: Optional[str] = None,
+        as_of_iso: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Computes and upserts SOS Live Copilot token metrics & costs into `dental_call_token_metrics`."""
+        computed = compute_live_copilot_usage(
+            token_metrics=token_metrics,
+            model_selection=model_selection,
+            as_of_iso=as_of_iso,
+        )
+        hints = computed["hints"]
+        comp = computed["compliance"]
+        stt = computed["stt"]
+        now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+        existing_res = await session.execute(
+            select(DentalCallTokenMetrics).where(DentalCallTokenMetrics.job_id == job_id)
+        )
+        existing = existing_res.scalar_one_or_none()
+        sim_tok = int(getattr(existing, "sim_agent_total_tokens", 0) or 0) if existing else 0
+        sim_cost = float(getattr(existing, "sim_agent_cost_usd", 0.0) or 0.0) if existing else 0.0
+        qa_tok = int(getattr(existing, "qa_total_tokens", 0) or 0) if existing else 0
+        qa_cost = float(getattr(existing, "qa_cost_usd", 0.0) or 0.0) if existing else 0.0
+
+        live_tok = int(computed["total_tokens"])
+        live_cost = float(computed["total_cost_usd"])
+        raw_bundle = {
+            "token_metrics": token_metrics or {},
+            "model_selection": model_selection or {},
+            "computed_by_model": hints.get("by_model", {}),
+            "computed_stt": stt,
+        }
+
+        values = {
+            "job_id": job_id,
+            "call_type": call_type,
+            "clinic_id": clinic_id,
+            "live_primary_model": computed["primary_model"],
+            "live_compliance_model": computed["compliance_model"],
+            "live_stt_model": computed["stt_model"],
+            "live_hints_requested": hints["requests"],
+            "live_hints_emitted": hints["emitted"],
+            "live_hints_failed": hints["failed"],
+            "live_fallback_events_count": computed["fallback_events_count"],
+            "live_hint_input_tokens": hints["input_tokens"],
+            "live_hint_cached_tokens": hints["cached_tokens"],
+            "live_hint_cache_write_tokens": hints["cache_write_tokens"],
+            "live_hint_output_tokens": hints["output_tokens"],
+            "live_hint_reasoning_tokens": hints["reasoning_tokens"],
+            "live_hint_total_tokens": hints["total_tokens"],
+            "live_hint_cost_usd": hints["cost_usd"],
+            "live_compliance_audits": comp["audits_performed"],
+            "live_compliance_input_tokens": comp["input_tokens"],
+            "live_compliance_cached_tokens": comp["cached_tokens"],
+            "live_compliance_output_tokens": comp["output_tokens"],
+            "live_compliance_reasoning_tokens": comp["reasoning_tokens"],
+            "live_compliance_total_tokens": comp["total_tokens"],
+            "live_compliance_cost_usd": comp["cost_usd"],
+            "live_stt_sessions": stt["sessions_opened"],
+            "live_stt_audio_seconds": stt["audio_seconds_streamed"],
+            "live_stt_input_tokens": stt["input_tokens"],
+            "live_stt_output_tokens": stt["output_tokens"],
+            "live_stt_thoughts_tokens": stt["thoughts_tokens"],
+            "live_stt_total_tokens": stt["total_tokens"],
+            "live_stt_cost_usd": stt["cost_usd"],
+            "live_stt_fallback_applied": stt["fallback_applied"],
+            "live_total_tokens": live_tok,
+            "live_cost_usd": live_cost,
+            "raw_live_token_metrics": json.dumps(raw_bundle),
+            "total_tokens": live_tok + sim_tok + qa_tok,
+            "total_cost_usd": round(live_cost + sim_cost + qa_cost, 6),
+            "created_at": getattr(existing, "created_at", None) or now_iso if existing else now_iso,
+            "updated_at": now_iso,
+        }
+
+        stmt = pg_insert(DentalCallTokenMetrics).values(**values)
+        update_cols = {k: getattr(stmt.excluded, k) for k in values.keys() if k not in ("job_id", "created_at")}
+        stmt = stmt.on_conflict_do_update(index_elements=["job_id"], set_=update_cols)
+        await session.execute(stmt)
+        return computed
+
+    async def upsert_sim_token_metrics(
+        self,
+        session: AsyncSession,
+        job_id: str,
+        model_usage: Optional[List[Dict[str, Any]]],
+        fallback_model: Optional[str] = "gemini-3.8-live",
+        call_type: str = "simulation",
+    ) -> Dict[str, Any]:
+        """Aggregates and upserts AutoCoach STS simulator usage metrics into `dental_call_token_metrics`."""
+        agg = aggregate_agent_usage(model_usage, fallback_model=fallback_model)
+        now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+        existing_res = await session.execute(
+            select(DentalCallTokenMetrics).where(DentalCallTokenMetrics.job_id == job_id)
+        )
+        existing = existing_res.scalar_one_or_none()
+        live_tok = int(getattr(existing, "live_total_tokens", 0) or 0) if existing else 0
+        live_cost = float(getattr(existing, "live_cost_usd", 0.0) or 0.0) if existing else 0.0
+        qa_tok = int(getattr(existing, "qa_total_tokens", 0) or 0) if existing else 0
+        qa_cost = float(getattr(existing, "qa_cost_usd", 0.0) or 0.0) if existing else 0.0
+
+        sim_tok = int(agg["total_tokens"])
+        sim_cost = float(agg["cost_usd"])
+
+        values = {
+            "job_id": job_id,
+            "call_type": call_type,
+            "sim_agent_model_name": agg["model_name"] if model_usage else None,
+            "sim_agent_input_tokens": agg["input_tokens"],
+            "sim_agent_input_cached_tokens": agg["input_cached_tokens"],
+            "sim_agent_input_text_tokens": agg["input_text_tokens"],
+            "sim_agent_input_audio_tokens": agg["input_audio_tokens"],
+            "sim_agent_output_tokens": agg["output_tokens"],
+            "sim_agent_output_text_tokens": agg["output_text_tokens"],
+            "sim_agent_output_audio_tokens": agg["output_audio_tokens"],
+            "sim_agent_reasoning_tokens": agg["reasoning_tokens"],
+            "sim_agent_total_tokens": sim_tok,
+            "sim_agent_cost_usd": sim_cost,
+            "raw_sim_model_usage": json.dumps(model_usage) if model_usage is not None else None,
+            "total_tokens": live_tok + sim_tok + qa_tok,
+            "total_cost_usd": round(live_cost + sim_cost + qa_cost, 6),
+            "created_at": getattr(existing, "created_at", None) or now_iso if existing else now_iso,
+            "updated_at": now_iso,
+        }
+
+        stmt = pg_insert(DentalCallTokenMetrics).values(**values)
+        update_cols = {k: getattr(stmt.excluded, k) for k in values.keys() if k not in ("job_id", "created_at")}
+        stmt = stmt.on_conflict_do_update(index_elements=["job_id"], set_=update_cols)
+        await session.execute(stmt)
+        return agg
+
+    async def upsert_qa_token_metrics(
+        self,
+        session: AsyncSession,
+        job_id: str,
+        token_usage: Optional[Dict[str, Any]],
+        call_type: Optional[str] = None,
+    ) -> None:
+        """Updates Dental QA evaluation token usage & combined totals in `dental_call_token_metrics`."""
+        tokens = token_usage or {}
+        now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+        existing_res = await session.execute(
+            select(DentalCallTokenMetrics).where(DentalCallTokenMetrics.job_id == job_id)
+        )
+        existing = existing_res.scalar_one_or_none()
+        live_tok = int(getattr(existing, "live_total_tokens", 0) or 0) if existing else 0
+        live_cost = float(getattr(existing, "live_cost_usd", 0.0) or 0.0) if existing else 0.0
+        sim_tok = int(getattr(existing, "sim_agent_total_tokens", 0) or 0) if existing else 0
+        sim_cost = float(getattr(existing, "sim_agent_cost_usd", 0.0) or 0.0) if existing else 0.0
+
+        qa_prompt = int(tokens.get("prompt_tokens", 0) or 0)
+        qa_cached = int(tokens.get("cached_tokens", 0) or 0)
+        qa_cand = int(tokens.get("candidates_tokens", 0) or 0)
+        qa_thoughts = int(tokens.get("thoughts_tokens", 0) or 0)
+        qa_total = int(tokens.get("total_tokens", 0) or (qa_prompt + qa_cand + qa_thoughts))
+        qa_cost = float(tokens.get("total_cost_usd", 0.0) or 0.0)
+        stages = tokens.get("stages")
+
+        values = {
+            "job_id": job_id,
+            "call_type": (getattr(existing, "call_type", None) if existing else None) or call_type,
+            "qa_model_name": tokens.get("model_name"),
+            "qa_prompt_tokens": qa_prompt,
+            "qa_cached_tokens": qa_cached,
+            "qa_candidates_tokens": qa_cand,
+            "qa_thoughts_tokens": qa_thoughts,
+            "qa_total_tokens": qa_total,
+            "qa_cost_usd": round(qa_cost, 6),
+            "raw_qa_stage_usage": json.dumps(stages) if stages is not None else None,
+            "total_tokens": live_tok + sim_tok + qa_total,
+            "total_cost_usd": round(live_cost + sim_cost + qa_cost, 6),
+            "created_at": getattr(existing, "created_at", None) or now_iso if existing else now_iso,
+            "updated_at": now_iso,
+        }
+
+        stmt = pg_insert(DentalCallTokenMetrics).values(**values)
+        update_cols = {k: getattr(stmt.excluded, k) for k in values.keys() if k not in ("job_id", "created_at")}
+        stmt = stmt.on_conflict_do_update(index_elements=["job_id"], set_=update_cols)
+        await session.execute(stmt)
+
+    async def reset_qa_metrics(self, session: AsyncSession, job_id: str) -> None:
+        """Resets QA token usage & removes stale `dental_evaluations` on retry while preserving live/sim metrics."""
+        now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        await session.execute(
+            delete(DentalCallEvaluation).where(DentalCallEvaluation.job_id == job_id)
+        )
+        res = await session.execute(
+            select(DentalCallTokenMetrics).where(DentalCallTokenMetrics.job_id == job_id)
+        )
+        row = res.scalar_one_or_none()
+        if row:
+            live_tok = int(row.live_total_tokens or 0)
+            live_cost = float(row.live_cost_usd or 0.0)
+            sim_tok = int(row.sim_agent_total_tokens or 0)
+            sim_cost = float(row.sim_agent_cost_usd or 0.0)
+            row.qa_model_name = None
+            row.qa_prompt_tokens = 0
+            row.qa_cached_tokens = 0
+            row.qa_candidates_tokens = 0
+            row.qa_thoughts_tokens = 0
+            row.qa_total_tokens = 0
+            row.qa_cost_usd = 0.0
+            row.raw_qa_stage_usage = None
+            row.total_tokens = live_tok + sim_tok
+            row.total_cost_usd = round(live_cost + sim_cost, 6)
+            row.updated_at = now_iso
+
+    async def get_token_metrics_map(
+        self, session: AsyncSession, job_ids: Optional[List[str]] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        """Fetches `dental_call_token_metrics` rows as dicts keyed by `job_id`."""
+        stmt = select(DentalCallTokenMetrics)
+        if job_ids is not None:
+            if not job_ids:
+                return {}
+            stmt = stmt.where(DentalCallTokenMetrics.job_id.in_(job_ids))
+        res = await session.execute(stmt)
+        rows = res.scalars().all()
+        return {row.job_id: self._token_row_to_dict(row) for row in rows}
+
+    async def get_token_metrics_by_job_id(
+        self, session: AsyncSession, job_id: str
+    ) -> Optional[Dict[str, Any]]:
+        res = await session.execute(
+            select(DentalCallTokenMetrics).where(DentalCallTokenMetrics.job_id == job_id)
+        )
+        row = res.scalar_one_or_none()
+        return self._token_row_to_dict(row) if row else None
+
+    @staticmethod
+    def _token_row_to_dict(row: DentalCallTokenMetrics) -> Dict[str, Any]:
+        return {
+            "job_id": row.job_id,
+            "call_type": row.call_type,
+            "clinic_id": row.clinic_id,
+            "live_primary_model": row.live_primary_model,
+            "live_compliance_model": row.live_compliance_model,
+            "live_stt_model": row.live_stt_model,
+            "live_hints_requested": row.live_hints_requested or 0,
+            "live_hints_emitted": row.live_hints_emitted or 0,
+            "live_hints_failed": row.live_hints_failed or 0,
+            "live_fallback_events_count": row.live_fallback_events_count or 0,
+            "live_hint_input_tokens": row.live_hint_input_tokens or 0,
+            "live_hint_cached_tokens": row.live_hint_cached_tokens or 0,
+            "live_hint_cache_write_tokens": row.live_hint_cache_write_tokens or 0,
+            "live_hint_output_tokens": row.live_hint_output_tokens or 0,
+            "live_hint_reasoning_tokens": row.live_hint_reasoning_tokens or 0,
+            "live_hint_total_tokens": row.live_hint_total_tokens or 0,
+            "live_hint_cost_usd": float(row.live_hint_cost_usd or 0.0),
+            "live_compliance_audits": row.live_compliance_audits or 0,
+            "live_compliance_input_tokens": row.live_compliance_input_tokens or 0,
+            "live_compliance_cached_tokens": row.live_compliance_cached_tokens or 0,
+            "live_compliance_output_tokens": row.live_compliance_output_tokens or 0,
+            "live_compliance_reasoning_tokens": row.live_compliance_reasoning_tokens or 0,
+            "live_compliance_total_tokens": row.live_compliance_total_tokens or 0,
+            "live_compliance_cost_usd": float(row.live_compliance_cost_usd or 0.0),
+            "live_stt_sessions": row.live_stt_sessions or 0,
+            "live_stt_audio_seconds": float(row.live_stt_audio_seconds or 0.0),
+            "live_stt_input_tokens": row.live_stt_input_tokens or 0,
+            "live_stt_output_tokens": row.live_stt_output_tokens or 0,
+            "live_stt_thoughts_tokens": row.live_stt_thoughts_tokens or 0,
+            "live_stt_total_tokens": row.live_stt_total_tokens or 0,
+            "live_stt_cost_usd": float(row.live_stt_cost_usd or 0.0),
+            "live_stt_fallback_applied": bool(row.live_stt_fallback_applied),
+            "live_total_tokens": row.live_total_tokens or 0,
+            "live_cost_usd": float(row.live_cost_usd or 0.0),
+            "raw_live_token_metrics": row.raw_live_token_metrics,
+            "sim_agent_model_name": row.sim_agent_model_name,
+            "sim_agent_input_tokens": row.sim_agent_input_tokens or 0,
+            "sim_agent_input_cached_tokens": row.sim_agent_input_cached_tokens or 0,
+            "sim_agent_input_text_tokens": row.sim_agent_input_text_tokens or 0,
+            "sim_agent_input_audio_tokens": row.sim_agent_input_audio_tokens or 0,
+            "sim_agent_output_tokens": row.sim_agent_output_tokens or 0,
+            "sim_agent_output_text_tokens": row.sim_agent_output_text_tokens or 0,
+            "sim_agent_output_audio_tokens": row.sim_agent_output_audio_tokens or 0,
+            "sim_agent_reasoning_tokens": row.sim_agent_reasoning_tokens or 0,
+            "sim_agent_total_tokens": row.sim_agent_total_tokens or 0,
+            "sim_agent_cost_usd": float(row.sim_agent_cost_usd or 0.0),
+            "raw_sim_model_usage": row.raw_sim_model_usage,
+            "qa_model_name": row.qa_model_name,
+            "qa_prompt_tokens": row.qa_prompt_tokens or 0,
+            "qa_cached_tokens": row.qa_cached_tokens or 0,
+            "qa_candidates_tokens": row.qa_candidates_tokens or 0,
+            "qa_thoughts_tokens": row.qa_thoughts_tokens or 0,
+            "qa_total_tokens": row.qa_total_tokens or 0,
+            "qa_cost_usd": float(row.qa_cost_usd or 0.0),
+            "raw_qa_stage_usage": row.raw_qa_stage_usage,
+            "total_tokens": row.total_tokens or 0,
+            "total_cost_usd": float(row.total_cost_usd or 0.0),
+            "created_at": row.created_at,
+            "updated_at": row.updated_at,
+        }
 
 
 # Singleton instance accessor

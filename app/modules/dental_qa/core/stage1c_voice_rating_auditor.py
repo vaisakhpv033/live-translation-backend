@@ -364,9 +364,11 @@ def _create_fallback_response(
     resp = VoiceRatingAuditResponse.from_blocks(block_a, block_b, block_c, block_d, block_e)
     zero_usage = {
         "promptTokenCount": 0,
+        "cachedContentTokenCount": 0,
         "candidatesTokenCount": 0,
         "thoughtsTokenCount": 0,
         "totalTokenCount": 0,
+        "subcalls": {},
     }
     return resp, zero_usage
 
@@ -465,9 +467,14 @@ async def audit_voice_rating_parameters(
 
         combined_usage = {
             "promptTokenCount": usage_abcd.get("promptTokenCount", 0) + usage_e.get("promptTokenCount", 0),
+            "cachedContentTokenCount": usage_abcd.get("cachedContentTokenCount", 0) + usage_e.get("cachedContentTokenCount", 0),
             "candidatesTokenCount": usage_abcd.get("candidatesTokenCount", 0) + usage_e.get("candidatesTokenCount", 0),
             "thoughtsTokenCount": usage_abcd.get("thoughtsTokenCount", 0) + usage_e.get("thoughtsTokenCount", 0),
             "totalTokenCount": usage_abcd.get("totalTokenCount", 0) + usage_e.get("totalTokenCount", 0),
+            "subcalls": {
+                "stage1c_voice_abcd": usage_abcd,
+                "stage1c_voice_e": usage_e,
+            },
         }
 
         return consolidated_response, combined_usage
