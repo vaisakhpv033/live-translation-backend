@@ -66,6 +66,11 @@ GEMINI_TEXT_RATES: Dict[str, Dict[str, float]] = {
         "cached_input": 0.03,
         "output": 2.50,
     },
+    "gemini-decision-1": {
+        "input": 0.10,
+        "cached_input": 0.10,
+        "output": 0.0,
+    },
 }
 
 GEMINI_38_FLASH_STANDARD_RATES: Dict[str, float] = {
@@ -139,6 +144,7 @@ _MODEL_ALIASES: Dict[str, str] = {
     "gemini-35-flash-lite": "gemini-3.5-flash-lite",
     "gemini-35-lite": "gemini-3.5-flash-lite",
     "gemini-3.5-lite": "gemini-3.5-flash-lite",
+    "gemini-decision": "gemini-decision-1",
     "claude-haiku-5.5": "claude-haiku-5-5",
     "claude-haiku": "claude-haiku-5-5",
     "haiku-5-5": "claude-haiku-5-5",

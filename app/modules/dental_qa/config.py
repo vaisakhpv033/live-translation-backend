@@ -52,6 +52,10 @@ class DentalQAConfig:
         return int(os.getenv("MAX_CONCURRENT_GEMINI_CALLS", "10"))
 
     GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/models"
+    GEMINI_DECISIONS_API_URL: str = "https://generativelanguage.googleapis.com/v1beta/decisions"
+
+    STAGE1C_MODE: str = os.getenv("STAGE1C_MODE", "decisions")  # "decisions" | "legacy"
+    STAGE1C_DECISION_MODEL: str = os.getenv("STAGE1C_DECISION_MODEL", "gemini-decision-1")
 
 
 settings = DentalQAConfig()

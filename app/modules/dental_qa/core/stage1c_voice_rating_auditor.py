@@ -8,21 +8,29 @@ Evaluates conversation against 27 granular Voice Rating Parameters across 5 sess
 - Block E: Overall Communication (E1 to E12)
 
 Architecture:
-- Splits LLM workload into 2 concurrent sub-calls (Blocks A-D, and Block E) to avoid token truncation.
+- Default ('decisions' mode): Uses a single consolidated Gemini Decisions API call
+  (`gemini-decision-1`) driven by `protocols/voice_rating_parameters.json` to classify
+  the 23 text-analyzable parameters (`followed`, `partially_followed`, `not_followed`,
+  `not_applicable`) with zero output/thinking tokens and blank reasoning/evidence_quote.
+- Acoustic-only parameters (E3 fillers, E5 interruptions, E7 vocal tone) are excluded
+  from the Decisions API and defaulted to `not possible to analyze`.
 - Parameter E2 (Dead Air > 45s) is evaluated deterministically from watchdog telemetry.
-- Standardized verdicts: 'followed', 'partially followed', 'not followed', 'not possible to analyze'.
 """
 
-import json
-import logging
 import asyncio
+import logging
 from typing import Optional, Tuple, Dict, Any, List
-import httpx
-from pydantic import ValidationError
 
 from app.modules.dental_qa.config import settings
-from app.modules.dental_qa.schemas.gemini_schema import to_gemini_schema
-from app.modules.dental_qa.core.gemini_caller import execute_gemini_structured_call
+from app.modules.dental_qa.core.gemini_caller import (
+    execute_gemini_decisions_call,
+    execute_gemini_structured_call,
+)
+from app.modules.dental_qa.protocols import (
+    build_voice_rating_decision_questions,
+    get_voice_rating_question_map,
+    load_voice_rating_parameters,
+)
 from app.modules.dental_qa.schemas.voice_rating import (
     VoiceVerdict,
     VoiceRatingParameterItem,
@@ -33,6 +41,13 @@ from app.modules.dental_qa.schemas.voice_rating import (
 )
 
 logger = logging.getLogger("dental_qa_engine.stage1c")
+
+DECISION_CHOICE_TO_VERDICT: Dict[str, VoiceVerdict] = {
+    "followed": VoiceVerdict.FOLLOWED,
+    "partially_followed": VoiceVerdict.PARTIALLY_FOLLOWED,
+    "not_followed": VoiceVerdict.NOT_FOLLOWED,
+    "not_applicable": VoiceVerdict.NOT_POSSIBLE,
+}
 
 # ==============================================================================
 # SUB-CALL 1: SYSTEM PROMPT FOR STRUCTURAL BLOCKS A, B, C, D (15 Parameters)
@@ -278,35 +293,24 @@ async def _execute_gemini_call(
     )
 
 
-FALLBACK_QUESTIONS: Dict[str, str] = {
-    "A1": "deliver a proper greeting that included his/her name and the name of the practice?",
-    "A2": "offer to help the caller ?",
-    "A3": "ask for the callers name and verify the number ?",
-    "A4": "ask whether the caller is a new patient or not before scheduling the appointment in Dentrix, so that we can ask the patient to press 1 at the right time?",
-    "B1": "probe the caller inorder to ascertain the nature of his/her query/issue?",
-    "B2": "offer the appropriate solution to the caller?",
-    "C1": "display adequate subject matter knowledge during the conversation?",
-    "C2": "highlight the merits of the Doctor and the practice during the conversation?",
-    "C3": "offer appropriate (upto 2 and no more) rebuttals for the objections raised by the caller?",
-    "C4": "explain the rates, procedure & timings properly?",
-    "C5": "volunteer to book an appointment for the caller during the conversation?",
-    "D1": "paraphrase the caller's query/issue and the solution offered during the call?",
-    "D2": "insist on the prospect sending the paperwork in advance during the conversation?",
-    "D3": "check with the caller whether he/she had answered all of the queries before concluding the conversation ?",
-    "D4": "wish the caller appropriately before concluding the conversation?",
-    "E1": "express empathy over the caller's situation ?",
-    "E2": "Was there Dead Air of more than 45s during the conversation ?",
-    "E3": "use excessive fillers during the conversation?",
-    "E4": "display active listening skills?",
-    "E5": "interrupt the caller during the conversation?",
-    "E6": "Was the Executive courteous with the caller during the call?",
-    "E7": "Was the executive enthusiastic during the call? This includes intonation in the voice too",
-    "E8": "follow the protocol while placing the call on hold?",
-    "E9": "capture the caller's details accurately?",
-    "E10": "Did the Executive comprehend what the caller was saying in the first instance?",
-    "E11": "Was the Executive able to explain himself well?",
-    "E12": "Was the executive to the point and not wasted client minutes?",
-}
+async def _execute_decisions_call(
+    input_content: str,
+    questions: Dict[str, Dict[str, Any]],
+    model_name: Optional[str] = None,
+    http_timeout: Optional[float] = None,
+    stage_name: str = "Stage 1C Decisions",
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Helper to execute a Gemini Decisions API call for Stage 1C."""
+    return await execute_gemini_decisions_call(
+        input_content=input_content,
+        questions=questions,
+        stage_name=stage_name,
+        model_name=model_name,
+        timeout=http_timeout,
+    )
+
+
+FALLBACK_QUESTIONS: Dict[str, str] = get_voice_rating_question_map()
 
 
 def _make_fallback_item(
@@ -373,6 +377,204 @@ def _create_fallback_response(
     return resp, zero_usage
 
 
+async def _audit_via_decisions_api(
+    transcript: str,
+    dead_air_triggered: Optional[bool] = None,
+    timeout: Optional[float] = None,
+) -> Tuple[VoiceRatingAuditResponse, dict]:
+    """
+    Executes Stage 1C using a single consolidated Gemini Decisions API call across
+    all 23 text-analyzable parameters, defaulting acoustic-only parameters (E3, E5, E7)
+    to NOT_POSSIBLE and preserving deterministic E2 watchdog telemetry.
+    """
+    doc = load_voice_rating_parameters()
+    questions = build_voice_rating_decision_questions()
+    decision_model = getattr(settings, "STAGE1C_DECISION_MODEL", "gemini-decision-1")
+
+    answers, usage = await _execute_decisions_call(
+        input_content=f"[CONVERSATION TRANSCRIPT TO AUDIT]:\n{transcript}",
+        questions=questions,
+        model_name=decision_model,
+        http_timeout=timeout,
+        stage_name="Stage 1C Voice Rating (Decisions API)",
+    )
+
+    session_blocks: Dict[str, VoiceRatingSessionBlock] = {}
+    for block in doc.get("blocks", []):
+        session_id = block["session_id"]
+        session_title = block["session_title"]
+        items: List[VoiceRatingParameterItem] = []
+
+        for param in block.get("parameters", []):
+            code = param["code"]
+            mode = param.get("evaluation_mode")
+            question_text = param["parameter_question"]
+
+            if mode == "deterministic_watchdog":
+                items.append(_make_fallback_item(code, dead_air_triggered=dead_air_triggered))
+                continue
+
+            if mode == "default_not_applicable":
+                items.append(
+                    VoiceRatingParameterItem(
+                        code=code,
+                        parameter_question=question_text,
+                        verdict=VoiceVerdict.NOT_POSSIBLE,
+                        evidence_quote="",
+                        reasoning="",
+                    )
+                )
+                continue
+
+            answer_obj = answers.get(code) if isinstance(answers, dict) else None
+            choice_raw = ""
+            if isinstance(answer_obj, dict):
+                choice_raw = str(answer_obj.get("choice") or "").strip().lower()
+            verdict = DECISION_CHOICE_TO_VERDICT.get(choice_raw, VoiceVerdict.NOT_POSSIBLE)
+
+            items.append(
+                VoiceRatingParameterItem(
+                    code=code,
+                    parameter_question=question_text,
+                    verdict=verdict,
+                    evidence_quote="",
+                    reasoning="",
+                )
+            )
+
+        session_blocks[session_id] = VoiceRatingSessionBlock.from_parameters(
+            session_id, session_title, items
+        )
+
+    consolidated_response = VoiceRatingAuditResponse.from_blocks(
+        block_a=session_blocks["A"],
+        block_b=session_blocks["B"],
+        block_c=session_blocks["C"],
+        block_d=session_blocks["D"],
+        block_e=session_blocks["E"],
+    )
+
+    prompt_tokens = int(usage.get("promptTokenCount") or 0)
+    total_tokens = int(usage.get("totalTokenCount") or prompt_tokens)
+    model_used = usage.get("model") or decision_model
+    combined_usage = {
+        "model": model_used,
+        "promptTokenCount": prompt_tokens,
+        "cachedContentTokenCount": int(usage.get("cachedContentTokenCount") or 0),
+        "candidatesTokenCount": 0,
+        "thoughtsTokenCount": 0,
+        "totalTokenCount": total_tokens,
+        "subcalls": {
+            "stage1c_voice_decisions": {
+                **usage,
+                "model": model_used,
+            },
+        },
+    }
+    return consolidated_response, combined_usage
+
+
+async def _audit_legacy_subcalls(
+    transcript: str,
+    dead_air_triggered: Optional[bool] = None,
+    model_name: Optional[str] = None,
+    timeout: Optional[float] = None,
+) -> Tuple[VoiceRatingAuditResponse, dict]:
+    """Legacy 2-subcall generative implementation retained for rollback/testing."""
+    prompt_abcd = f"{SYSTEM_PROMPT_BLOCKS_ABCD}\n\n[CONVERSATION TRANSCRIPT TO AUDIT]:\n{transcript}"
+    prompt_e = f"{SYSTEM_PROMPT_BLOCK_E}\n\n[CONVERSATION TRANSCRIPT TO AUDIT]:\n{transcript}"
+
+    task_abcd = _execute_gemini_call(
+        prompt_abcd,
+        Stage1CBlocksABCDRawResponse,
+        model_name=model_name,
+        http_timeout=timeout,
+        stage_name="Stage 1C Sub-call 1 (Blocks A-D)",
+    )
+    task_e = _execute_gemini_call(
+        prompt_e,
+        Stage1CBlockERawResponse,
+        model_name=model_name,
+        http_timeout=timeout,
+        stage_name="Stage 1C Sub-call 2 (Block E)",
+    )
+
+    results = await asyncio.gather(task_abcd, task_e, return_exceptions=True)
+    res_abcd, res_e = results[0], results[1]
+
+    # Process Sub-call 1 (Blocks A-D) with isolation
+    usage_abcd = {}
+    if isinstance(res_abcd, Exception):
+        logger.warning(f"Stage 1C Sub-call 1 (Blocks A-D) failed: {res_abcd}. Generating fallback for A-D.")
+        err_abcd = str(res_abcd)
+        params_a = [_make_fallback_item(c, error_msg=err_abcd) for c in ("A1", "A2", "A3", "A4")]
+        params_b = [_make_fallback_item(c, error_msg=err_abcd) for c in ("B1", "B2")]
+        params_c = [_make_fallback_item(c, error_msg=err_abcd) for c in ("C1", "C2", "C3", "C4", "C5")]
+        params_d = [_make_fallback_item(c, error_msg=err_abcd) for c in ("D1", "D2", "D3", "D4")]
+    else:
+        raw_abcd, usage_abcd = res_abcd
+        params_a = raw_abcd.session_a_parameters
+        params_b = raw_abcd.session_b_parameters
+        params_c = raw_abcd.session_c_parameters
+        params_d = raw_abcd.session_d_parameters
+
+    block_a = VoiceRatingSessionBlock.from_parameters("A", "Opening", params_a)
+    block_b = VoiceRatingSessionBlock.from_parameters("B", "Initial Addressal", params_b)
+    block_c = VoiceRatingSessionBlock.from_parameters("C", "Persuasion", params_c)
+    block_d = VoiceRatingSessionBlock.from_parameters("D", "Closure", params_d)
+
+    # Process Sub-call 2 (Block E) with deterministic E2 injection and isolation
+    usage_e = {}
+    e2_item = _make_fallback_item("E2", dead_air_triggered=dead_air_triggered)
+
+    if isinstance(res_e, Exception):
+        logger.warning(f"Stage 1C Sub-call 2 (Block E) failed: {res_e}. Generating fallback for E.")
+        err_e = str(res_e)
+        e_params = []
+        for c in ("E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9", "E10", "E11", "E12"):
+            if c == "E2":
+                e_params.append(e2_item)
+            else:
+                e_params.append(_make_fallback_item(c, error_msg=err_e))
+    else:
+        raw_e, usage_e = res_e
+        e_params = []
+        e2_inserted = False
+        for p in raw_e.session_e_parameters:
+            code_upper = (p.code or "").upper().strip()
+            if not e2_inserted and code_upper in ("E3", "E4", "E5", "E6", "E7", "E8", "E9", "E10", "E11", "E12"):
+                e_params.append(e2_item)
+                e2_inserted = True
+            if code_upper != "E2":
+                e_params.append(p)
+        if not e2_inserted:
+            e_params.append(e2_item)
+
+    block_e = VoiceRatingSessionBlock.from_parameters("E", "Overall Communication", e_params)
+
+    consolidated_response = VoiceRatingAuditResponse.from_blocks(
+        block_a=block_a,
+        block_b=block_b,
+        block_c=block_c,
+        block_d=block_d,
+        block_e=block_e,
+    )
+
+    combined_usage = {
+        "promptTokenCount": usage_abcd.get("promptTokenCount", 0) + usage_e.get("promptTokenCount", 0),
+        "cachedContentTokenCount": usage_abcd.get("cachedContentTokenCount", 0) + usage_e.get("cachedContentTokenCount", 0),
+        "candidatesTokenCount": usage_abcd.get("candidatesTokenCount", 0) + usage_e.get("candidatesTokenCount", 0),
+        "thoughtsTokenCount": usage_abcd.get("thoughtsTokenCount", 0) + usage_e.get("thoughtsTokenCount", 0),
+        "totalTokenCount": usage_abcd.get("totalTokenCount", 0) + usage_e.get("totalTokenCount", 0),
+        "subcalls": {
+            "stage1c_voice_abcd": usage_abcd,
+            "stage1c_voice_e": usage_e,
+        },
+    }
+
+    return consolidated_response, combined_usage
+
+
 async def audit_voice_rating_parameters(
     transcript: str,
     dead_air_triggered: Optional[bool] = None,
@@ -381,104 +583,25 @@ async def audit_voice_rating_parameters(
 ) -> Tuple[VoiceRatingAuditResponse, dict]:
     """
     Executes Stage 1C Voice Rating Parameters evaluation.
-    Dispatches 2 parallel sub-calls (Blocks A-D, and Block E) with sub-call isolation.
-    Deterministically injects E2 from watchdog telemetry.
+    Uses a single consolidated Decisions API call by default (STAGE1C_MODE='decisions'),
+    with optional 'legacy' mode retained for rollback.
+    Deterministically injects E2 from watchdog telemetry and defaults acoustic-only
+    parameters (E3, E5, E7) to NOT_POSSIBLE in Decisions mode.
     """
     try:
-        prompt_abcd = f"{SYSTEM_PROMPT_BLOCKS_ABCD}\n\n[CONVERSATION TRANSCRIPT TO AUDIT]:\n{transcript}"
-        prompt_e = f"{SYSTEM_PROMPT_BLOCK_E}\n\n[CONVERSATION TRANSCRIPT TO AUDIT]:\n{transcript}"
-
-        task_abcd = _execute_gemini_call(
-            prompt_abcd,
-            Stage1CBlocksABCDRawResponse,
-            model_name=model_name,
-            http_timeout=timeout,
-            stage_name="Stage 1C Sub-call 1 (Blocks A-D)",
+        mode = str(getattr(settings, "STAGE1C_MODE", "decisions") or "decisions").strip().lower()
+        if mode == "legacy":
+            return await _audit_legacy_subcalls(
+                transcript=transcript,
+                dead_air_triggered=dead_air_triggered,
+                model_name=model_name,
+                timeout=timeout,
+            )
+        return await _audit_via_decisions_api(
+            transcript=transcript,
+            dead_air_triggered=dead_air_triggered,
+            timeout=timeout,
         )
-        task_e = _execute_gemini_call(
-            prompt_e,
-            Stage1CBlockERawResponse,
-            model_name=model_name,
-            http_timeout=timeout,
-            stage_name="Stage 1C Sub-call 2 (Block E)",
-        )
-
-        results = await asyncio.gather(task_abcd, task_e, return_exceptions=True)
-        res_abcd, res_e = results[0], results[1]
-
-        # Process Sub-call 1 (Blocks A-D) with isolation
-        usage_abcd = {}
-        if isinstance(res_abcd, Exception):
-            logger.warning(f"Stage 1C Sub-call 1 (Blocks A-D) failed: {res_abcd}. Generating fallback for A-D.")
-            err_abcd = str(res_abcd)
-            params_a = [_make_fallback_item(c, error_msg=err_abcd) for c in ("A1", "A2", "A3", "A4")]
-            params_b = [_make_fallback_item(c, error_msg=err_abcd) for c in ("B1", "B2")]
-            params_c = [_make_fallback_item(c, error_msg=err_abcd) for c in ("C1", "C2", "C3", "C4", "C5")]
-            params_d = [_make_fallback_item(c, error_msg=err_abcd) for c in ("D1", "D2", "D3", "D4")]
-        else:
-            raw_abcd, usage_abcd = res_abcd
-            params_a = raw_abcd.session_a_parameters
-            params_b = raw_abcd.session_b_parameters
-            params_c = raw_abcd.session_c_parameters
-            params_d = raw_abcd.session_d_parameters
-
-        block_a = VoiceRatingSessionBlock.from_parameters("A", "Opening", params_a)
-        block_b = VoiceRatingSessionBlock.from_parameters("B", "Initial Addressal", params_b)
-        block_c = VoiceRatingSessionBlock.from_parameters("C", "Persuasion", params_c)
-        block_d = VoiceRatingSessionBlock.from_parameters("D", "Closure", params_d)
-
-        # Process Sub-call 2 (Block E) with deterministic E2 injection and isolation
-        usage_e = {}
-        e2_item = _make_fallback_item("E2", dead_air_triggered=dead_air_triggered)
-
-        if isinstance(res_e, Exception):
-            logger.warning(f"Stage 1C Sub-call 2 (Block E) failed: {res_e}. Generating fallback for E.")
-            err_e = str(res_e)
-            e_params = []
-            for c in ("E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9", "E10", "E11", "E12"):
-                if c == "E2":
-                    e_params.append(e2_item)
-                else:
-                    e_params.append(_make_fallback_item(c, error_msg=err_e))
-        else:
-            raw_e, usage_e = res_e
-            e_params = []
-            e2_inserted = False
-            for p in raw_e.session_e_parameters:
-                code_upper = (p.code or "").upper().strip()
-                if not e2_inserted and code_upper in ("E3", "E4", "E5", "E6", "E7", "E8", "E9", "E10", "E11", "E12"):
-                    e_params.append(e2_item)
-                    e2_inserted = True
-                if code_upper != "E2":
-                    e_params.append(p)
-            if not e2_inserted:
-                e_params.append(e2_item)
-
-        block_e = VoiceRatingSessionBlock.from_parameters("E", "Overall Communication", e_params)
-
-        # Assemble consolidated response
-        consolidated_response = VoiceRatingAuditResponse.from_blocks(
-            block_a=block_a,
-            block_b=block_b,
-            block_c=block_c,
-            block_d=block_d,
-            block_e=block_e,
-        )
-
-        combined_usage = {
-            "promptTokenCount": usage_abcd.get("promptTokenCount", 0) + usage_e.get("promptTokenCount", 0),
-            "cachedContentTokenCount": usage_abcd.get("cachedContentTokenCount", 0) + usage_e.get("cachedContentTokenCount", 0),
-            "candidatesTokenCount": usage_abcd.get("candidatesTokenCount", 0) + usage_e.get("candidatesTokenCount", 0),
-            "thoughtsTokenCount": usage_abcd.get("thoughtsTokenCount", 0) + usage_e.get("thoughtsTokenCount", 0),
-            "totalTokenCount": usage_abcd.get("totalTokenCount", 0) + usage_e.get("totalTokenCount", 0),
-            "subcalls": {
-                "stage1c_voice_abcd": usage_abcd,
-                "stage1c_voice_e": usage_e,
-            },
-        }
-
-        return consolidated_response, combined_usage
-
     except Exception as exc:
         logger.error(
             f"Stage 1C Voice Rating Auditor encountered an error: {exc}. Generating resilient diagnostic fallback.",
