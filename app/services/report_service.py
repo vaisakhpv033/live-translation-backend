@@ -322,12 +322,6 @@ class ReportService(IReportService):
                 live_cost = float(t_row.get("live_cost_usd") or 0.0)
                 sim_cost = float(t_row.get("sim_agent_cost_usd") or 0.0)
                 qa_cost = float(t_row.get("qa_cost_usd") or 0.0)
-            elif include_token_stats:
-                parsed_summary = self._parse_json_field(r.get("summary"))
-                if isinstance(parsed_summary, dict) and isinstance(parsed_summary.get("token_usage"), dict):
-                    tu = parsed_summary["token_usage"]
-                    qa_tok = int(tu.get("total_tokens") or 0)
-                    qa_cost = float(tu.get("total_cost_usd") or 0.0)
 
             row_total_tokens = live_tok + sim_tok + qa_tok
             row_total_cost = round(live_cost + sim_cost + qa_cost, 6)
@@ -483,7 +477,6 @@ class ReportService(IReportService):
     def _build_usage_summaries(
         self,
         token_row: Optional[dict],
-        summary: Any,
     ) -> tuple[
         Optional[DentalLiveUsageSummary],
         Optional[DentalSimAgentUsageSummary],
@@ -581,21 +574,6 @@ class ReportService(IReportService):
 
             total_cost = round(float(token_row.get("total_cost_usd") or 0.0), 6)
 
-        if qa_usage is None and isinstance(summary, dict) and isinstance(summary.get("token_usage"), dict):
-            tu = summary["token_usage"]
-            qa_usage = DentalQAUsageSummary(
-                model_name=tu.get("model_name"),
-                prompt_tokens=int(tu.get("prompt_tokens") or 0),
-                cached_tokens=int(tu.get("cached_tokens") or 0),
-                candidates_tokens=int(tu.get("candidates_tokens") or 0),
-                thoughts_tokens=int(tu.get("thoughts_tokens") or 0),
-                total_tokens=int(tu.get("total_tokens") or 0),
-                cost_usd=round(float(tu.get("total_cost_usd") or 0.0), 6),
-                stages=tu.get("stages") if isinstance(tu.get("stages"), dict) else None,
-            )
-            if not token_row:
-                total_cost = qa_usage.cost_usd
-
         return live_usage, sim_usage, qa_usage, total_cost
 
     def _row_to_report_detail(
@@ -613,7 +591,6 @@ class ReportService(IReportService):
         chat_history = self._parse_chat_history(row.get("chat_history"))
         live_usage, sim_usage, qa_usage, total_cost = self._build_usage_summaries(
             token_row=token_row,
-            summary=summary,
         )
 
         return ReportDetail(

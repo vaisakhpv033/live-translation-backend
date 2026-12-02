@@ -576,3 +576,53 @@ def test_model_aliases_resolve_cleanly():
     assert res["compliance_model"] == "gemini-3.8-flash"
     assert res["hints"]["cost_usd"] == pytest.approx(0.00015, abs=1e-6)
     assert res["compliance"]["cost_usd"] == pytest.approx(0.001125, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_old_report_without_token_table_row_does_not_fallback_to_summary():
+    old_row = {
+        "job_id": "job_old_legacy_dental",
+        "room": "DENTAL-Scheduling-Old-123",
+        "started_at": "2026-11-01T10:00:00Z",
+        "ended_at": "2026-11-01T10:05:00Z",
+        "duration_seconds": 300,
+        "overall_score": 82,
+        "status": "completed",
+        "customer_name": "Old Patient",
+        "agent_type": "AutoCoach STS",
+        "sales_rep": "Rep",
+        "scenario": "dental_scheduling",
+        "summary": json.dumps({
+            "readiness_assessment": "Ready With Supervision",
+            "token_usage": {
+                "prompt_tokens": 14143,
+                "cached_tokens": 0,
+                "candidates_tokens": 2962,
+                "thoughts_tokens": 17359,
+                "total_tokens": 34464,
+                "total_cost_usd": 0.0868,
+            },
+        }),
+        "chat_history": None,
+    }
+
+    mock_repo = MagicMock(spec=IReportRepository)
+    mock_repo.get_autocoach_reports = AsyncMock(return_value=[old_row])
+    mock_repo.get_by_job_id = AsyncMock(return_value=old_row)
+    mock_repo.get_dental_token_metrics_map = AsyncMock(return_value={})
+    mock_repo.get_dental_token_metrics = AsyncMock(return_value=None)
+
+    service = ReportService(repository=mock_repo, evaluation_service=MagicMock())
+
+    listed = await service.list_autocoach_reports()
+    assert listed.reports[0].qa_total_tokens == 0
+    assert listed.reports[0].total_cost_usd == 0.0
+    assert listed.stats["total_qa_tokens"] == 0
+    assert listed.stats["total_cost_usd"] == 0.0
+
+    detail = await service.get_autocoach_report("job_old_legacy_dental")
+    assert detail is not None
+    assert detail.live_usage is None
+    assert detail.sim_agent_usage is None
+    assert detail.qa_usage is None
+    assert detail.total_cost_usd == 0.0
