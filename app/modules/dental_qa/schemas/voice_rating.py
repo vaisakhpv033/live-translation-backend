@@ -26,6 +26,13 @@ class VoiceRatingParameterItem(BaseModel):
     verdict: VoiceVerdict = Field(description="Adherence verdict: followed, partially followed, not followed, or not possible to analyze")
     evidence_quote: str = Field(default="", description="Verbatim quote from dialogue if applicable")
     reasoning: str = Field(default="", description="Detailed clinical and behavioral justification for the verdict")
+    expected_response: str = Field(
+        default="",
+        description=(
+            "Personalized, speakable example of what the trainee should have said for this call. "
+            "Required when verdict is not followed; empty string for followed, partially followed, or not possible to analyze."
+        ),
+    )
 
 
 # --- Raw Sub-call Schemas for Gemini Structured JSON Generation ---

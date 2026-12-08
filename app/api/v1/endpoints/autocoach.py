@@ -2,6 +2,8 @@ import json
 import logging
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, status, Response
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
 from app.schemas.autocoach import (
     AutoCoachSessionCreate,
@@ -23,6 +25,43 @@ from app.api.dependencies import get_autocoach_service, get_report_service
 
 logger = logging.getLogger("translation-agent-backend.api.v1.endpoints.autocoach")
 router = APIRouter()
+
+
+class VoiceCoachingTTSRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1200, description="Text to synthesize as speech")
+    job_id: Optional[str] = Field(None, description="Optional report job id for tracing")
+    code: Optional[str] = Field(None, description="Optional voice parameter code for tracing")
+
+
+@router.post(
+    "/voice-coaching/tts",
+    summary="Synthesize Voice Coaching Speech (Streaming PCM)",
+)
+async def synthesize_voice_coaching_tts(payload: VoiceCoachingTTSRequest):
+    """Streams natural speech audio for a personalized voice-coaching expected response."""
+    try:
+        from app.modules.dental_qa.core.gemini_tts import stream_speech_pcm
+
+        audio_iter, meta = await stream_speech_pcm(payload.text)
+        return StreamingResponse(
+            audio_iter,
+            media_type=meta.get("mime_type") or "audio/L16;rate=24000;channels=1",
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Voice-Coaching-Code": (payload.code or "")[:16],
+                "X-Audio-Sample-Rate": str(meta.get("sample_rate", 24000)),
+                "X-Audio-Bits-Per-Sample": str(meta.get("bits_per_sample", 16)),
+                "X-Audio-Channels": str(meta.get("channels", 1)),
+            },
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        logger.exception(f"Voice coaching TTS failed (job_id={payload.job_id}, code={payload.code}): {e}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to synthesize voice coaching audio.",
+        )
 
 
 @router.post(

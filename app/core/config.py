@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     GEMINI_EVALUATION_MODEL: str = Field(default="gemini-4-hydrogen", description="Gemini model for QA evaluation")
     GEMINI_EVALUATION_THINKING_LEVEL: str = Field(default="low", description="Thinking level for QA evaluation (low, medium, high, xhigh)")
 
+    # Gemini TTS (voice coaching playback)
+    GEMINI_TTS_MODEL: str = Field(default="gemini-3.8-flash-lite-tts", description="Gemini model used for text-to-speech")
+    GEMINI_TTS_VOICE: str = Field(default="Fola", description="Prebuilt Gemini TTS voice name")
+
     # USV Doctor AutoCoach Post-Call Reporting Webhook
     AUTOCOACH_REPORT_WEBHOOK_URL: str = Field(
         default="https://translation.vaisakhpv.space/api/v1/usv-doctor/reports",
@@ -120,7 +124,7 @@ class Settings(BaseSettings):
     )
 
     # CORS Settings
-    ALLOWED_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+    ALLOWED_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173"
 
     @property
     def cors_origins(self) -> list[str]:

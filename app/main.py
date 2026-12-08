@@ -69,6 +69,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Audio-Sample-Rate", "X-Audio-Bits-Per-Sample", "X-Audio-Channels", "X-Voice-Coaching-Code", "Content-Type"],
 )
 
 # Include API v1 router

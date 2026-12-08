@@ -61,7 +61,11 @@ For each parameter, assign one of four standardized verdicts:
 - "not followed": The trainee omitted the requirement or breached protocol.
 - "not possible to analyze": The call was dropped/disconnected or the situation did not present an opportunity.
 
-Provide the exact parameter code, the evaluation question, the verdict, a verbatim evidence quote (if applicable), and detailed reasoning.
+Provide the exact parameter code, the evaluation question, the verdict, a verbatim evidence quote (if applicable), detailed reasoning, and an `expected_response`.
+
+`expected_response` rules:
+- If verdict is "not followed": provide a concise, natural, speakable script the trainee SHOULD have said in this exact call. Personalize it using caller name, reason, symptoms, appointment details, or context from the transcript when available. Keep it professional and clinic-appropriate.
+- If verdict is "followed", "partially followed", or "not possible to analyze": return an empty string "".
 
 PARAMETERS TO EVALUATE:
 
@@ -189,6 +193,10 @@ For each parameter, assign one of four standardized verdicts:
 - "partially followed": The requirement was partially met, inconsistent, or contained minor errors.
 - "not followed": The trainee omitted the requirement or exhibited unprofessional behavior.
 - "not possible to analyze": The call was dropped or transcript data lacks acoustic/interactional evidence.
+
+For each parameter also provide `expected_response`:
+- If verdict is "not followed": provide a concise, natural, speakable script the trainee SHOULD have said in this exact call. Personalize it to the transcript/context when available; for behavioral issues give a short coaching script the trainee can say next time.
+- If verdict is "followed", "partially followed", or "not possible to analyze": return an empty string "".
 
 PARAMETERS TO EVALUATE:
 

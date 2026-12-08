@@ -57,5 +57,19 @@ class DentalQAConfig:
     STAGE1C_MODE: str = os.getenv("STAGE1C_MODE", "decisions")  # "decisions" | "legacy"
     STAGE1C_DECISION_MODEL: str = os.getenv("STAGE1C_DECISION_MODEL", "gemini-decision-1")
 
+    @property
+    def GEMINI_TTS_MODEL(self) -> str:
+        s = self._get_app_settings()
+        if s and getattr(s, "GEMINI_TTS_MODEL", None):
+            return s.GEMINI_TTS_MODEL
+        return os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
+
+    @property
+    def GEMINI_TTS_VOICE(self) -> str:
+        s = self._get_app_settings()
+        if s and getattr(s, "GEMINI_TTS_VOICE", None):
+            return s.GEMINI_TTS_VOICE
+        return os.getenv("GEMINI_TTS_VOICE", "Fola")
+
 
 settings = DentalQAConfig()
