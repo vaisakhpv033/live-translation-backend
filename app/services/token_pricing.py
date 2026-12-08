@@ -508,6 +508,16 @@ def compute_live_copilot_usage(
     selection = model_selection if isinstance(model_selection, dict) else {}
 
     primary_model = selection.get("primary_model")
+    da_raw = (
+        metrics.get("decision_alerts")
+        if isinstance(metrics.get("decision_alerts"), dict)
+        else None
+    )
+    comp_raw = (
+        metrics.get("compliance_auditor")
+        if isinstance(metrics.get("compliance_auditor"), dict)
+        else None
+    )
     compliance_model = normalize_model_id(
         selection.get("compliance_model") or "gemini-3.8-flash",
         "gemini-3.8-flash",
@@ -603,25 +613,76 @@ def compute_live_copilot_usage(
         hint_output_tokens = _safe_int(ht.get("total_output_tokens"))
         hint_total_tokens = _safe_int(ht.get("total_tokens"))
 
-    # Compliance auditor (Gemini OpenAI-compatible usage)
-    comp_raw = (
-        metrics.get("compliance_auditor")
-        if isinstance(metrics.get("compliance_auditor"), dict)
-        else {}
-    )
-    comp_audits = _safe_int(comp_raw.get("audits_performed"))
-    comp_in = _safe_int(comp_raw.get("input_tokens"))
-    comp_cached = _safe_int(comp_raw.get("cached_tokens"))
-    comp_out = _safe_int(comp_raw.get("output_tokens"))
-    comp_reason = _safe_int(comp_raw.get("reasoning_tokens"))
-    comp_total = _safe_int(comp_raw.get("total_tokens")) or (comp_in + comp_out)
-    comp_cost = _compute_gemini_openai_cost_usd(
-        model_name=compliance_model,
-        input_tokens=comp_in,
-        cached_tokens=comp_cached,
-        output_tokens=comp_out,
-        as_of_iso=as_of_iso,
-    )
+    # Decision Alerts (gemini-decision-1) or Legacy Compliance Auditor (Gemini OpenAI-compatible usage)
+    decision_alerts_block: Optional[Dict[str, Any]] = None
+    if da_raw:
+        da_model = normalize_model_id(
+            da_raw.get("model") or selection.get("decision_model") or "gemini-decision-1",
+            "gemini-decision-1",
+        )
+        da_sent = _safe_int(da_raw.get("requests_sent"))
+        da_succeeded = _safe_int(da_raw.get("requests_succeeded"))
+        da_failed = _safe_int(da_raw.get("requests_failed"))
+        da_questions = _safe_int(da_raw.get("questions_evaluated"))
+        da_in = _safe_int(da_raw.get("input_tokens"))
+        da_cached = _safe_int(da_raw.get("cached_tokens"))
+        da_out = _safe_int(da_raw.get("output_tokens"))
+        da_total = _safe_int(da_raw.get("total_tokens")) or (da_in + da_out)
+        da_avg_lat = _safe_int(da_raw.get("avg_lat"))
+        da_peak_lat = _safe_int(da_raw.get("peak_lat"))
+        da_min_lat = _safe_int(da_raw.get("min_lat"))
+        da_modalities = (
+            {str(k).lower(): _safe_int(v) for k, v in da_raw.get("input_tokens_by_modality", {}).items()}
+            if isinstance(da_raw.get("input_tokens_by_modality"), dict)
+            else {}
+        )
+        da_cost = _compute_gemini_openai_cost_usd(
+            model_name=da_model,
+            input_tokens=da_in,
+            cached_tokens=da_cached,
+            output_tokens=da_out,
+            as_of_iso=as_of_iso,
+        )
+        decision_alerts_block = {
+            "model": da_model,
+            "requests_sent": da_sent,
+            "requests_succeeded": da_succeeded,
+            "requests_failed": da_failed,
+            "questions_evaluated": da_questions,
+            "input_tokens": da_in,
+            "cached_tokens": da_cached,
+            "input_tokens_by_modality": da_modalities,
+            "output_tokens": da_out,
+            "total_tokens": da_total,
+            "estimated_cost_usd": da_cost,
+            "cost_usd": da_cost,
+            "avg_lat": da_avg_lat,
+            "peak_lat": da_peak_lat,
+            "min_lat": da_min_lat,
+        }
+        compliance_model = da_model
+        comp_audits = da_succeeded or da_sent
+        comp_in = da_in
+        comp_cached = da_cached
+        comp_out = da_out
+        comp_reason = 0
+        comp_total = da_total
+        comp_cost = da_cost
+    else:
+        comp_dict = comp_raw if comp_raw is not None else {}
+        comp_audits = _safe_int(comp_dict.get("audits_performed"))
+        comp_in = _safe_int(comp_dict.get("input_tokens"))
+        comp_cached = _safe_int(comp_dict.get("cached_tokens"))
+        comp_out = _safe_int(comp_dict.get("output_tokens"))
+        comp_reason = _safe_int(comp_dict.get("reasoning_tokens"))
+        comp_total = _safe_int(comp_dict.get("total_tokens")) or (comp_in + comp_out)
+        comp_cost = _compute_gemini_openai_cost_usd(
+            model_name=compliance_model,
+            input_tokens=comp_in,
+            cached_tokens=comp_cached,
+            output_tokens=comp_out,
+            as_of_iso=as_of_iso,
+        )
 
     # Live STT (gemini-3.5-transcribe-live)
     stt_raw = metrics.get("stt") if isinstance(metrics.get("stt"), dict) else {}
@@ -688,6 +749,7 @@ def compute_live_copilot_usage(
             "total_tokens": comp_total,
             "cost_usd": comp_cost,
         },
+        "decision_alerts": decision_alerts_block,
         "stt": {
             "model_name": stt_model,
             "sessions_opened": stt_sessions,

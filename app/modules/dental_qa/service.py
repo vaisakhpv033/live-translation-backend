@@ -557,12 +557,15 @@ class DentalQAService:
 
         live_tok = int(computed["total_tokens"])
         live_cost = float(computed["total_cost_usd"])
+        decision_alerts = computed.get("decision_alerts")
         raw_bundle = {
             "token_metrics": token_metrics or {},
             "model_selection": model_selection or {},
             "computed_by_model": hints.get("by_model", {}),
             "computed_stt": stt,
         }
+        if decision_alerts is not None:
+            raw_bundle["computed_decision_alerts"] = decision_alerts
 
         values = {
             "job_id": job_id,

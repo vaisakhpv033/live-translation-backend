@@ -7,6 +7,7 @@ from app.schemas.report import (
     DentalLiveUsageSummary,
     DentalQAUsageSummary,
     DentalSimAgentUsageSummary,
+    LiveDecisionAlertsBreakdown,
     ReportCreate,
     ReportDetail,
     ReportListResponse,
@@ -16,6 +17,35 @@ from app.repositories.report_repository import IReportRepository
 from app.services.evaluation_service import IEvaluationService
 
 logger = logging.getLogger("translation-agent-backend.services.report_service")
+
+
+def _pick_defined(*values: Any, default: Any = None) -> Any:
+    """Returns the first value that is not None (preserving explicit 0/0.0)."""
+    for v in values:
+        if v is not None:
+            return v
+    return default
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if val is None or val == "":
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        try:
+            return max(0, int(float(val)))
+        except (TypeError, ValueError):
+            return 0
+
+
+def _safe_nonneg_float(val: Any) -> float:
+    if val is None or val == "":
+        return 0.0
+    try:
+        return max(0.0, float(val))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class IReportService(ABC):
@@ -497,9 +527,57 @@ class ReportService(IReportService):
             )
             if has_live:
                 raw_live = self._parse_json_field(token_row.get("raw_live_token_metrics"))
+                raw_live_dict = raw_live if isinstance(raw_live, dict) else {}
+                raw_tm = raw_live_dict.get("token_metrics") if isinstance(raw_live_dict.get("token_metrics"), dict) else {}
+                da_src = (
+                    raw_live_dict.get("computed_decision_alerts")
+                    or raw_live_dict.get("decision_alerts")
+                    or raw_tm.get("decision_alerts")
+                )
+                decision_alerts_model: Optional[LiveDecisionAlertsBreakdown] = None
+                if isinstance(da_src, dict) and da_src:
+                    da_cost = round(
+                        _safe_nonneg_float(
+                            _pick_defined(
+                                da_src.get("estimated_cost_usd"),
+                                da_src.get("cost_usd"),
+                                token_row.get("live_compliance_cost_usd"),
+                                default=0.0,
+                            )
+                        ),
+                        6,
+                    )
+                    da_in = _safe_nonneg_int(_pick_defined(da_src.get("input_tokens"), token_row.get("live_compliance_input_tokens"), default=0))
+                    da_out = _safe_nonneg_int(_pick_defined(da_src.get("output_tokens"), token_row.get("live_compliance_output_tokens"), default=0))
+                    da_tot = _safe_nonneg_int(_pick_defined(da_src.get("total_tokens"), token_row.get("live_compliance_total_tokens"), default=da_in + da_out))
+                    da_modalities = (
+                        {str(k): _safe_nonneg_int(v) for k, v in da_src.get("input_tokens_by_modality", {}).items()}
+                        if isinstance(da_src.get("input_tokens_by_modality"), dict)
+                        else {}
+                    )
+                    decision_alerts_model = LiveDecisionAlertsBreakdown(
+                        model=_pick_defined(da_src.get("model"), token_row.get("live_compliance_model"), default="gemini-decision-1"),
+                        requests_sent=_safe_nonneg_int(_pick_defined(da_src.get("requests_sent"), token_row.get("live_compliance_audits"), default=0)),
+                        requests_succeeded=_safe_nonneg_int(_pick_defined(da_src.get("requests_succeeded"), token_row.get("live_compliance_audits"), default=0)),
+                        requests_failed=_safe_nonneg_int(da_src.get("requests_failed")),
+                        questions_evaluated=_safe_nonneg_int(da_src.get("questions_evaluated")),
+                        input_tokens=da_in,
+                        cached_tokens=_safe_nonneg_int(_pick_defined(da_src.get("cached_tokens"), token_row.get("live_compliance_cached_tokens"), default=0)),
+                        input_tokens_by_modality=da_modalities,
+                        output_tokens=da_out,
+                        total_tokens=da_tot,
+                        estimated_cost_usd=da_cost,
+                        cost_usd=da_cost,
+                        avg_lat=_safe_nonneg_int(da_src.get("avg_lat")),
+                        peak_lat=_safe_nonneg_int(da_src.get("peak_lat")),
+                        min_lat=_safe_nonneg_int(da_src.get("min_lat")),
+                    )
+
+                has_da = decision_alerts_model is not None
                 live_usage = DentalLiveUsageSummary(
                     primary_model=token_row.get("live_primary_model"),
-                    compliance_model=token_row.get("live_compliance_model"),
+                    decision_alert_model=decision_alerts_model.model if has_da else None,
+                    compliance_model=None if has_da else token_row.get("live_compliance_model"),
                     stt_model=token_row.get("live_stt_model"),
                     hints_requested=token_row.get("live_hints_requested", 0),
                     hints_emitted=token_row.get("live_hints_emitted", 0),
@@ -512,13 +590,23 @@ class ReportService(IReportService):
                     hint_reasoning_tokens=token_row.get("live_hint_reasoning_tokens", 0),
                     hint_total_tokens=token_row.get("live_hint_total_tokens", 0),
                     hint_cost_usd=round(float(token_row.get("live_hint_cost_usd") or 0.0), 6),
-                    compliance_audits=token_row.get("live_compliance_audits", 0),
-                    compliance_input_tokens=token_row.get("live_compliance_input_tokens", 0),
-                    compliance_cached_tokens=token_row.get("live_compliance_cached_tokens", 0),
-                    compliance_output_tokens=token_row.get("live_compliance_output_tokens", 0),
-                    compliance_reasoning_tokens=token_row.get("live_compliance_reasoning_tokens", 0),
-                    compliance_total_tokens=token_row.get("live_compliance_total_tokens", 0),
-                    compliance_cost_usd=round(float(token_row.get("live_compliance_cost_usd") or 0.0), 6),
+                    decision_alerts=decision_alerts_model,
+                    decision_alert_requests_sent=decision_alerts_model.requests_sent if has_da else None,
+                    decision_alert_requests_succeeded=decision_alerts_model.requests_succeeded if has_da else None,
+                    decision_alert_requests_failed=decision_alerts_model.requests_failed if has_da else None,
+                    decision_alert_questions_evaluated=decision_alerts_model.questions_evaluated if has_da else None,
+                    decision_alert_input_tokens=decision_alerts_model.input_tokens if has_da else None,
+                    decision_alert_output_tokens=decision_alerts_model.output_tokens if has_da else None,
+                    decision_alert_total_tokens=decision_alerts_model.total_tokens if has_da else None,
+                    decision_alert_cost_usd=decision_alerts_model.cost_usd if has_da else None,
+                    decision_alert_avg_lat=decision_alerts_model.avg_lat if has_da else None,
+                    compliance_audits=0 if has_da else token_row.get("live_compliance_audits", 0),
+                    compliance_input_tokens=0 if has_da else token_row.get("live_compliance_input_tokens", 0),
+                    compliance_cached_tokens=0 if has_da else token_row.get("live_compliance_cached_tokens", 0),
+                    compliance_output_tokens=0 if has_da else token_row.get("live_compliance_output_tokens", 0),
+                    compliance_reasoning_tokens=0 if has_da else token_row.get("live_compliance_reasoning_tokens", 0),
+                    compliance_total_tokens=0 if has_da else token_row.get("live_compliance_total_tokens", 0),
+                    compliance_cost_usd=0.0 if has_da else round(float(token_row.get("live_compliance_cost_usd") or 0.0), 6),
                     stt_sessions=token_row.get("live_stt_sessions", 0),
                     stt_audio_seconds=round(float(token_row.get("live_stt_audio_seconds") or 0.0), 2),
                     stt_input_tokens=token_row.get("live_stt_input_tokens", 0),

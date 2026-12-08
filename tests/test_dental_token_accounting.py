@@ -550,6 +550,11 @@ async def test_report_service_exposes_token_usage_and_preserves_live_on_retry():
     detail = await service.get_autocoach_report("job_live_101")
     assert detail is not None
     assert detail.live_usage is not None
+    assert detail.live_usage.decision_alerts is None
+    assert detail.live_usage.decision_alert_model is None
+    assert detail.live_usage.decision_alert_requests_sent is None
+    assert detail.live_usage.decision_alert_input_tokens is None
+    assert detail.live_usage.compliance_model == "gemini-3.8-flash"
     assert detail.live_usage.total_tokens == 13_000
     assert detail.live_usage.cost_usd == pytest.approx(0.011, abs=1e-6)
     assert detail.qa_usage is not None
@@ -667,3 +672,263 @@ async def test_old_report_without_token_table_row_does_not_fallback_to_summary()
     assert detail.sim_agent_usage is None
     assert detail.qa_usage is None
     assert detail.total_cost_usd == 0.0
+
+
+def test_live_copilot_pricing_decision_alerts_gemini_decision_1():
+    token_metrics = {
+        "by_model": {
+            "claude-haiku-5-5": {
+                "provider": "claude",
+                "hints_requested": 4,
+                "hints_emitted": 4,
+                "hints_failed": 0,
+                "input_tokens": 1_000,
+                "cache_creation_input_tokens": 8_000,
+                "cache_read_input_tokens": 20_000,
+                "output_tokens": 1_000,
+                "thinking_tokens": 200,
+                "total_tokens": 30_000,
+            }
+        },
+        "decision_alerts": {
+            "model": "gemini-decision-1",
+            "requests_sent": 6,
+            "requests_succeeded": 5,
+            "requests_failed": 1,
+            "questions_evaluated": 100,
+            "input_tokens": 150_000,
+            "input_tokens_by_modality": {"text": 150_000},
+            "output_tokens": 0,
+            "total_tokens": 150_000,
+            "estimated_cost_usd": 0.015,
+            "avg_lat": 612,
+            "peak_lat": 890,
+            "min_lat": 410,
+        },
+        "stt": {
+            "model": "gemini-3.5-transcribe-live",
+            "sessions_opened": 1,
+            "usage_events_received": 10,
+            "audio_seconds_streamed": 120.0,
+            "input_tokens": 5_000,
+            "output_tokens": 200,
+            "thoughts_tokens": 0,
+            "total_tokens": 5_200,
+        },
+    }
+
+    res = compute_live_copilot_usage(
+        token_metrics=token_metrics,
+        model_selection={"primary_model": "claude-haiku-5-5"},
+        as_of_iso="2026-12-08T06:00:00Z",
+    )
+
+    assert res["decision_alerts"] is not None
+    assert res["decision_alerts"]["model"] == "gemini-decision-1"
+    assert res["decision_alerts"]["requests_sent"] == 6
+    assert res["decision_alerts"]["requests_succeeded"] == 5
+    assert res["decision_alerts"]["requests_failed"] == 1
+    assert res["decision_alerts"]["questions_evaluated"] == 100
+    assert res["decision_alerts"]["input_tokens"] == 150_000
+    assert res["decision_alerts"]["output_tokens"] == 0
+    assert res["decision_alerts"]["total_tokens"] == 150_000
+    # 150K * $0.10/1M = $0.015
+    assert res["decision_alerts"]["estimated_cost_usd"] == pytest.approx(0.015, abs=1e-6)
+    assert res["decision_alerts"]["cost_usd"] == pytest.approx(0.015, abs=1e-6)
+
+    assert res["compliance_model"] == "gemini-decision-1"
+    assert res["compliance"]["cost_usd"] == pytest.approx(0.015, abs=1e-6)
+
+    # Hints ($0.0018) + Decision Alerts ($0.015) + STT (5K*3.5/1M=0.0175 + 200*21/1M=0.0042 => 0.0217)
+    assert res["total_tokens"] == 30_000 + 150_000 + 5_200
+    assert res["total_cost_usd"] == pytest.approx(0.0018 + 0.015 + 0.0217, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_upsert_and_expose_decision_alerts_live_usage():
+    service = DentalQAService()
+    captured = {}
+
+    async def _fake_execute(stmt):
+        if hasattr(stmt, "compile") and "INSERT" in str(stmt):
+            captured["params"] = stmt.compile().params
+        res = MagicMock()
+        res.scalar_one_or_none.return_value = None
+        return res
+
+    mock_session = MagicMock()
+    mock_session.execute = AsyncMock(side_effect=_fake_execute)
+
+    computed = await service.upsert_live_token_metrics(
+        mock_session,
+        job_id="job_decision_usage_1",
+        token_metrics={
+            "decision_alerts": {
+                "model": "gemini-decision-1",
+                "requests_sent": 5,
+                "requests_succeeded": 5,
+                "requests_failed": 0,
+                "questions_evaluated": 83,
+                "input_tokens": 15_011,
+                "input_tokens_by_modality": {"text": 15_011},
+                "output_tokens": 0,
+                "total_tokens": 15_011,
+                "avg_lat": 619,
+            }
+        },
+        call_type="live-call",
+        clinic_id="citrus_smiles",
+        as_of_iso="2026-12-08T06:00:00Z",
+    )
+
+    assert computed["decision_alerts"]["cost_usd"] == pytest.approx(0.001501, abs=1e-6)
+    assert computed["total_tokens"] == 15_011
+    assert computed["total_cost_usd"] == pytest.approx(0.001501, abs=1e-6)
+    assert "params" in captured
+    assert "computed_decision_alerts" in json.loads(captured["params"]["raw_live_token_metrics"])
+
+    # Verify ReportService deserializes computed_decision_alerts into DentalLiveUsageSummary
+    raw_bundle_json = json.dumps({
+        "token_metrics": {},
+        "computed_decision_alerts": computed["decision_alerts"],
+    })
+    stored_row = {
+        "job_id": "job_decision_usage_1",
+        "room_id": "RM_DA",
+        "room": "sos-call-da",
+        "started_at": "2026-12-08T06:00:00Z",
+        "ended_at": "2026-12-08T06:05:00Z",
+        "duration_seconds": 300,
+        "overall_score": 90,
+        "status": "completed",
+        "agent_type": "SOS Live Copilot",
+        "scenario": "dental_live_call",
+        "summary": json.dumps({"readiness_assessment": "Production Ready"}),
+    }
+    token_row = {
+        "job_id": "job_decision_usage_1",
+        "call_type": "live-call",
+        "live_compliance_model": "gemini-decision-1",
+        "live_compliance_audits": 5,
+        "live_compliance_input_tokens": 15_011,
+        "live_compliance_output_tokens": 0,
+        "live_compliance_total_tokens": 15_011,
+        "live_compliance_cost_usd": 0.001501,
+        "live_total_tokens": 15_011,
+        "live_cost_usd": 0.001501,
+        "raw_live_token_metrics": raw_bundle_json,
+        "qa_model_name": "gemini-4-hydrogen",
+        "qa_total_tokens": 2_000,
+        "qa_cost_usd": 0.01,
+        "total_tokens": 17_011,
+        "total_cost_usd": 0.011501,
+    }
+    mock_repo = MagicMock(spec=IReportRepository)
+    mock_repo.get_by_job_id = AsyncMock(return_value=stored_row)
+    mock_repo.get_dental_token_metrics = AsyncMock(return_value=token_row)
+    report_service = ReportService(repository=mock_repo, evaluation_service=MagicMock())
+
+    detail = await report_service.get_autocoach_report("job_decision_usage_1")
+    assert detail is not None and detail.live_usage is not None
+    assert detail.live_usage.decision_alert_model == "gemini-decision-1"
+    assert detail.live_usage.decision_alerts is not None
+    assert detail.live_usage.decision_alerts.questions_evaluated == 83
+    assert detail.live_usage.decision_alert_input_tokens == 15_011
+    assert detail.live_usage.decision_alert_cost_usd == pytest.approx(0.001501, abs=1e-6)
+    assert detail.live_usage.decision_alert_avg_lat == 619
+    assert detail.live_usage.compliance_cost_usd == 0.0
+    assert detail.live_usage.compliance_audits == 0
+    assert detail.live_usage.compliance_model is None
+    assert detail.live_usage.total_tokens == 15_011
+    assert detail.live_usage.cost_usd == pytest.approx(0.001501, abs=1e-6)
+    assert detail.qa_usage is not None and detail.qa_usage.cost_usd == pytest.approx(0.01, abs=1e-6)
+    assert detail.total_cost_usd == pytest.approx(0.011501, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_decision_alerts_zero_succeeded_and_malformed_latency_and_empty_dict():
+    # Empty decision_alerts={} should not suppress compliance_auditor
+    fallback_res = compute_live_copilot_usage(
+        token_metrics={
+            "decision_alerts": {},
+            "compliance_auditor": {
+                "audits_performed": 2,
+                "input_tokens": 10_000,
+                "cached_tokens": 0,
+                "output_tokens": 100,
+            },
+        },
+        as_of_iso="2026-12-08T06:00:00Z",
+    )
+    assert fallback_res["decision_alerts"] is None
+    assert fallback_res["compliance"]["audits_performed"] == 2
+    assert fallback_res["compliance"]["cost_usd"] > 0
+
+    # Zero succeeded requests must stay 0 (not fall back to requests_sent/live_compliance_audits),
+    # and float-string / malformed latency values must not crash ReportService.
+    computed = compute_live_copilot_usage(
+        token_metrics={
+            "decision_alerts": {
+                "model": "gemini-decision-1",
+                "requests_sent": 3,
+                "requests_succeeded": 0,
+                "requests_failed": 3,
+                "questions_evaluated": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "avg_lat": "619.4",
+                "peak_lat": "N/A",
+            }
+        },
+        as_of_iso="2026-12-08T06:00:00Z",
+    )
+    raw_bundle_json = json.dumps({
+        "token_metrics": {},
+        "computed_decision_alerts": {
+            **computed["decision_alerts"],
+            "avg_lat": "619.4",
+            "peak_lat": "N/A",
+        },
+    })
+    stored_row = {
+        "job_id": "job_da_zero_fail",
+        "room_id": "RM_Z",
+        "room": "sos-call-z",
+        "started_at": "2026-12-08T06:00:00Z",
+        "ended_at": "2026-12-08T06:05:00Z",
+        "duration_seconds": 300,
+        "overall_score": 80,
+        "status": "completed",
+        "agent_type": "SOS Live Copilot",
+        "scenario": "dental_live_call",
+        "summary": json.dumps({"readiness_assessment": "Ready With Supervision"}),
+    }
+    token_row = {
+        "job_id": "job_da_zero_fail",
+        "call_type": "live-call",
+        "live_compliance_model": "gemini-decision-1",
+        "live_compliance_audits": 3,
+        "live_compliance_input_tokens": 0,
+        "live_compliance_output_tokens": 0,
+        "live_compliance_total_tokens": 0,
+        "live_compliance_cost_usd": 0.0,
+        "live_total_tokens": 0,
+        "live_cost_usd": 0.0,
+        "raw_live_token_metrics": raw_bundle_json,
+    }
+    mock_repo = MagicMock(spec=IReportRepository)
+    mock_repo.get_by_job_id = AsyncMock(return_value=stored_row)
+    mock_repo.get_dental_token_metrics = AsyncMock(return_value=token_row)
+    report_service = ReportService(repository=mock_repo, evaluation_service=MagicMock())
+
+    detail = await report_service.get_autocoach_report("job_da_zero_fail")
+    assert detail is not None and detail.live_usage is not None
+    assert detail.live_usage.decision_alert_requests_sent == 3
+    assert detail.live_usage.decision_alert_requests_succeeded == 0
+    assert detail.live_usage.decision_alert_requests_failed == 3
+    assert detail.live_usage.decision_alert_avg_lat == 619
+    assert detail.live_usage.decision_alerts is not None
+    assert detail.live_usage.decision_alerts.peak_lat == 0
+    assert detail.live_usage.compliance_audits == 0
+    assert detail.live_usage.compliance_cost_usd == 0.0

@@ -2,10 +2,31 @@ from pydantic import BaseModel, Field
 from typing import Optional, Any, Dict, List
 
 
+class LiveDecisionAlertsBreakdown(BaseModel):
+    """Normalized SOS Live Copilot Decision API (`gemini-decision-1`) usage breakdown."""
+
+    model: Optional[str] = None
+    requests_sent: int = 0
+    requests_succeeded: int = 0
+    requests_failed: int = 0
+    questions_evaluated: int = 0
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    input_tokens_by_modality: Dict[str, int] = Field(default_factory=dict)
+    output_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    cost_usd: float = 0.0
+    avg_lat: int = 0
+    peak_lat: int = 0
+    min_lat: int = 0
+
+
 class DentalLiveUsageSummary(BaseModel):
     """Normalized SOS Live Copilot token usage and cost breakdown."""
 
     primary_model: Optional[str] = None
+    decision_alert_model: Optional[str] = None
     compliance_model: Optional[str] = None
     stt_model: Optional[str] = None
     hints_requested: int = 0
@@ -19,6 +40,16 @@ class DentalLiveUsageSummary(BaseModel):
     hint_reasoning_tokens: int = 0
     hint_total_tokens: int = 0
     hint_cost_usd: float = 0.0
+    decision_alerts: Optional[LiveDecisionAlertsBreakdown] = None
+    decision_alert_requests_sent: Optional[int] = None
+    decision_alert_requests_succeeded: Optional[int] = None
+    decision_alert_requests_failed: Optional[int] = None
+    decision_alert_questions_evaluated: Optional[int] = None
+    decision_alert_input_tokens: Optional[int] = None
+    decision_alert_output_tokens: Optional[int] = None
+    decision_alert_total_tokens: Optional[int] = None
+    decision_alert_cost_usd: Optional[float] = None
+    decision_alert_avg_lat: Optional[int] = None
     compliance_audits: int = 0
     compliance_input_tokens: int = 0
     compliance_cached_tokens: int = 0
