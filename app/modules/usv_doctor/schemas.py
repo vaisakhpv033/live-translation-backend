@@ -49,6 +49,10 @@ class UsvDoctorTokenRequest(BaseModel):
 
     identity: str
     name: Optional[str] = None
+    allow_video: bool = Field(
+        default=False,
+        description="Allow camera video track publishing in addition to microphone audio.",
+    )
 
 
 class UsvDoctorWebhookPayload(BaseModel):

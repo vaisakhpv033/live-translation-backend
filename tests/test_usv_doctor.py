@@ -416,3 +416,70 @@ def test_qa_defaults_and_pricing_calculator():
     assert qa_cost == pytest.approx(2.2875, abs=1e-6)
 
 
+@pytest.mark.asyncio
+async def test_usv_doctor_token_allows_camera_only_when_video_enabled():
+    import jwt
+    from app.modules.usv_doctor.schemas import UsvDoctorTokenRequest
+
+    def _decode_sources(token_str: str) -> list[str]:
+        claims = jwt.decode(token_str, options={"verify_signature": False})
+        return claims["video"]["canPublishSources"]
+
+    mock_lk = MagicMock()
+
+    async def fake_create_room(req):
+        room = MagicMock()
+        room.name = req.name
+        room.sid = "RM_vid_001"
+        return room
+
+    mock_lk.room.create_room = AsyncMock(side_effect=fake_create_room)
+    mock_lk.agent_dispatch.create_dispatch = AsyncMock(return_value=MagicMock())
+    agent_part = MagicMock()
+    agent_part.kind = 2
+    agent_part.identity = "agent-ira-01"
+    part_resp = MagicMock()
+    part_resp.participants = [agent_part]
+    mock_lk.room.list_participants = AsyncMock(return_value=part_resp)
+
+    service = UsvDoctorService(lk_client=mock_lk)
+
+    # 1. Standard audio-only USV session -> microphone only
+    audio_req = UsvDoctorSessionCreate(
+        scenario="doctor-detailing",
+        extra_metadata={
+            "session_config": {
+                "version": "1.0",
+                "models": {"provider": "gemini", "model": "gemini-4-live"},
+                "instructions": {"system_prompt": "Audio only."},
+                "voice": {"provider": "gemini", "voice_id": "Fenrir"},
+            }
+        },
+    )
+    audio_resp = await service.create_and_dispatch_session(audio_req)
+    assert _decode_sources(audio_resp.token) == ["microphone"]
+
+    # 2. Video-enabled session -> microphone + camera
+    video_req = UsvDoctorSessionCreate(
+        scenario="video-presentation-coach",
+        extra_metadata={
+            "session_config": {
+                "version": "1.0",
+                "models": {"provider": "gemini", "model": "gemini-4-live"},
+                "instructions": {"system_prompt": "Video coach."},
+                "voice": {"provider": "gemini", "voice_id": "Fenrir"},
+                "video": {"enabled": True, "resolution": "low"},
+            }
+        },
+    )
+    video_resp = await service.create_and_dispatch_session(video_req)
+    assert _decode_sources(video_resp.token) == ["microphone", "camera"]
+
+    # 3. Token endpoint defaults to microphone only unless allow_video=True
+    t_default = service.generate_token("room-x", UsvDoctorTokenRequest(identity="user-1"))
+    t_video = service.generate_token("room-x", UsvDoctorTokenRequest(identity="user-1", allow_video=True))
+    assert _decode_sources(t_default.token) == ["microphone"]
+    assert _decode_sources(t_video.token) == ["microphone", "camera"]
+
+
+

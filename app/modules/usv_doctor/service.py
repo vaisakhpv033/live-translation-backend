@@ -211,10 +211,13 @@ class UsvDoctorService:
             )
 
         trainee_identity = f"trainee-{trainee_id}"
+        video_cfg = metadata.get("video")
+        allow_video = isinstance(video_cfg, dict) and video_cfg.get("enabled") is True
         token = self._build_trainee_token(
             room_name=room_name,
             identity=trainee_identity,
             name=trainee_name,
+            allow_video=allow_video,
         )
 
         return UsvDoctorSessionResponse(
@@ -297,6 +300,7 @@ class UsvDoctorService:
             room_name=room_name,
             identity=token_req.identity,
             name=token_req.name,
+            allow_video=bool(token_req.allow_video),
         )
         return TokenResponse(token=jwt_token, room_name=room_name, identity=token_req.identity)
 
@@ -311,13 +315,19 @@ class UsvDoctorService:
         return expected in ident or expected in p_name or ident.startswith("agent-") or ident.startswith("agent_")
 
     @staticmethod
-    def _build_trainee_token(room_name: str, identity: str, name: Optional[str] = None) -> str:
+    def _build_trainee_token(
+        room_name: str,
+        identity: str,
+        name: Optional[str] = None,
+        allow_video: bool = False,
+    ) -> str:
+        publish_sources = ["microphone", "camera"] if allow_video else ["microphone"]
         grants = api.VideoGrants(
             room_join=True,
             room=room_name,
             can_publish=True,
             can_subscribe=True,
-            can_publish_sources=["microphone"],
+            can_publish_sources=publish_sources,
         )
         token = (
             api.AccessToken(
