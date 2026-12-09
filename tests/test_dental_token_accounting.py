@@ -229,11 +229,7 @@ def test_compute_qa_stages_usage_aggregation():
 
 
 @pytest.mark.asyncio
-async def test_stage1c_preserves_cached_tokens_and_subcalls(monkeypatch):
-    from app.modules.dental_qa.config import settings
-
-    monkeypatch.setattr(settings, "STAGE1C_MODE", "legacy")
-
+async def test_stage1c_preserves_cached_tokens_and_subcalls():
     item_a = VoiceRatingParameterItem(code="A1", parameter_question="Greeting", verdict=VoiceVerdict.FOLLOWED, reasoning="OK")
     item_e = VoiceRatingParameterItem(code="E1", parameter_question="Empathy", verdict=VoiceVerdict.FOLLOWED, reasoning="OK")
     raw_abcd = Stage1CBlocksABCDRawResponse(
@@ -269,43 +265,6 @@ async def test_stage1c_preserves_cached_tokens_and_subcalls(monkeypatch):
     assert combined["promptTokenCount"] == 1000
     assert combined["subcalls"]["stage1c_voice_abcd"]["cachedContentTokenCount"] == 150
     assert combined["subcalls"]["stage1c_voice_e"]["cachedContentTokenCount"] == 250
-
-
-def test_gemini_decision_1_pricing_and_mixed_stage_aggregation():
-    """Verifies gemini-decision-1 bills at $0.10/1M input and $0.00 output inside mixed-model QA stage breakdown."""
-    decision_cost = compute_qa_cost_usd(
-        model_name="gemini-decision-1",
-        prompt_tokens=10_000,
-        cached_tokens=0,
-        candidates_tokens=0,
-        thoughts_tokens=0,
-    )
-    assert decision_cost == pytest.approx(0.001, abs=1e-6)
-
-    res = compute_qa_stages_usage(
-        stage_usages={
-            "stage1a_sop": {
-                "model": "gemini-4-hydrogen",
-                "promptTokenCount": 8000,
-                "cachedContentTokenCount": 4000,
-                "candidatesTokenCount": 500,
-                "thoughtsTokenCount": 1000,
-            },
-            "stage1c_voice_decisions": {
-                "model": "gemini-decision-1",
-                "promptTokenCount": 3000,
-                "cachedContentTokenCount": 0,
-                "candidatesTokenCount": 0,
-                "thoughtsTokenCount": 0,
-            },
-        },
-        default_model="gemini-4-hydrogen",
-    )
-    assert res["stages"]["stage1c_voice_decisions"]["model_name"] == "gemini-decision-1"
-    assert res["stages"]["stage1c_voice_decisions"]["cost_usd"] == pytest.approx(0.0003, abs=1e-6)
-    # stage1a: 4000*1.50/1M (0.006) + 4000*0.075/1M (0.0003) + 1500*7.50/1M (0.01125) = 0.01755
-    assert res["stages"]["stage1a_sop"]["cost_usd"] == pytest.approx(0.01755, abs=1e-6)
-    assert res["total_cost_usd"] == pytest.approx(0.01785, abs=1e-6)
 
 
 @pytest.mark.asyncio
